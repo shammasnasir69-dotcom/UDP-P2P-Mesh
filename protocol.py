@@ -16,6 +16,7 @@ class MessageType(IntEnum):
     FILE_ANNOUNCE = 11
     CHUNK_STORE = 12
     CHUNK_STORED = 13
+    DISCOVER = 14
 
 import struct
 
