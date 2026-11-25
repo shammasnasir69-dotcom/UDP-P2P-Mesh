@@ -6,7 +6,7 @@ class MessageType(IntEnum):
     JOIN = 1
     JOIN_ACK = 2
     LEAVE = 3
-    HEARTBEAT = 4
+    HEARTBEAT = 15
     CHAT = 5
     ACK = 6
     FILE_LIST = 7

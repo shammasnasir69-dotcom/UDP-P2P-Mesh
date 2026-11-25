@@ -1,3 +1,4 @@
+
 import socket
 import threading
 import time
@@ -13,59 +14,57 @@ PEER_ID = uuid.uuid4().int & 0xFFFFFFFF
 
 peers = {}
 peers_lock = threading.Lock()
-ack_events = {}
-ack_lock = threading.Lock()
-
-send_sequences = {}
-sequence_lock = threading.Lock()
-
-expected_sequences = {}
-received_messages = {}
-message_lock = threading.Lock()
-
-ACK_TIMEOUT = 1
-MAX_RETRIES = 3
-stop_event = threading.Event()
 
 
 def create_socket(port):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-
     sock.bind(("", port))
-
     return sock
 
 
 def announce_peer(sock, peer_port):
-    payload = str(peer_port).encode("utf-8")
+    while True:
+        payload = str(peer_port).encode("utf-8")
 
-    packet = create_packet(
-        MessageType.DISCOVER,
-        PEER_ID,
-        0,
-        payload
-    )
-
-    sock.sendto(packet, ("255.255.255.255", DISCOVERY_PORT))
-
-    while not stop_event.is_set():
         packet = create_packet(
-            MessageType.HEARTBEAT,
+            MessageType.DISCOVER,
             PEER_ID,
             0,
             payload
         )
 
         sock.sendto(packet, ("255.255.255.255", DISCOVERY_PORT))
+        time.sleep(BROADCAST_INTERVAL)
 
-        stop_event.wait(BROADCAST_INTERVAL)
+
+def send_heartbeats(sock):
+    while True:
+        packet = create_packet(
+            MessageType.HEARTBEAT,
+            PEER_ID,
+            0,
+            b""
+        )
+
+        with peers_lock:
+            destinations = list(peers.items())
+
+        for peer_id, details in destinations:
+            try:
+                sock.sendto(
+                    packet,
+                    (details["ip"], DISCOVERY_PORT)
+                )
+            except OSError:
+                pass
+
+        time.sleep(BROADCAST_INTERVAL)
 
 
 def receive_peers(sock):
-    while not stop_event.is_set():
+    while True:
         try:
             packet, address = sock.recvfrom(2048)
 
@@ -74,16 +73,7 @@ def receive_peers(sock):
             if sender_id == PEER_ID:
                 continue
 
-            if msg_type == MessageType.LEAVE:
-                with peers_lock:
-                    if sender_id in peers:
-                        del peers[sender_id]
-                        print(f"\nPeer left the network: {sender_id}")
-
-            elif msg_type in (
-                MessageType.DISCOVER,
-                MessageType.HEARTBEAT
-            ):
+            if msg_type == MessageType.DISCOVER:
                 peer_port = int(payload.decode("utf-8"))
 
                 with peers_lock:
@@ -101,61 +91,35 @@ def receive_peers(sock):
                         f"{sender_id} at {address[0]}:{peer_port}"
                     )
 
+            elif msg_type == MessageType.HEARTBEAT:
+                with peers_lock:
+                    if sender_id in peers:
+                        peers[sender_id]["last_seen"] = time.time()
+
         except (ValueError, UnicodeDecodeError):
             continue
 
-        except OSError:
-            if stop_event.is_set():
-                break
 
-
-def monitor_peers():
-    while not stop_event.is_set():
+def remove_inactive_peers():
+    while True:
         current_time = time.time()
 
         with peers_lock:
-            inactive_peers = []
+            inactive = [
+                peer_id
+                for peer_id, details in peers.items()
+                if current_time - details["last_seen"] > PEER_TIMEOUT
+            ]
 
-            for peer_id, details in peers.items():
-                if current_time - details["last_seen"] > PEER_TIMEOUT:
-                    inactive_peers.append(peer_id)
+            for peer_id in inactive:
+                details = peers.pop(peer_id)
 
-            for peer_id in inactive_peers:
-                del peers[peer_id]
-                print(f"\nPeer disconnected or crashed: {peer_id}")
+                print(
+                    f"\nPeer disconnected: "
+                    f"{peer_id} at {details['ip']}:{details['port']}"
+                )
 
-        stop_event.wait(2)
-
-
-def get_peers():
-    with peers_lock:
-        return {
-            peer_id: {
-                "ip": details["ip"],
-                "port": details["port"]
-            }
-            for peer_id, details in peers.items()
-        }
-
-
-def leave_network(sock, peer_port):
-    payload = str(peer_port).encode("utf-8")
-
-    packet = create_packet(
-        MessageType.LEAVE,
-        PEER_ID,
-        0,
-        payload
-    )
-
-    try:
-        sock.sendto(packet, ("255.255.255.255", DISCOVERY_PORT))
-        print("\nLeaving the network...")
-    except OSError:
-        pass
-
-    stop_event.set()
-    sock.close()
+        time.sleep(2)
 
 
 def start_discovery(peer_port):
@@ -174,168 +138,23 @@ def start_discovery(peer_port):
     ).start()
 
     threading.Thread(
-        target=monitor_peers,
+        target=send_heartbeats,
+        args=(sock,),
+        daemon=True
+    ).start()
+
+    threading.Thread(
+        target=remove_inactive_peers,
         daemon=True
     ).start()
 
     print(f"Peer ID: {PEER_ID}")
     print(f"Discovery running on port {DISCOVERY_PORT}")
 
-    return sock
 
-def create_peer_socket(peer_port):
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(("", peer_port))
-    sock.settimeout(0.5)
-
-    return sock
-
-
-def receive_messages(sock):
-    while not stop_event.is_set():
-        try:
-            packet, address = sock.recvfrom(2048)
-
-            msg_type, sender_id, seq_num, payload = parse_packet(packet)
-
-            # Handle acknowledgements
-            if msg_type == MessageType.ACK:
-                with ack_lock:
-                    event = ack_events.get((sender_id, seq_num))
-
-                if event:
-                    event.set()
-
-            # Handle chat messages
-            elif msg_type == MessageType.CHAT:
-
-                # Send ACK, including for duplicate messages
-                ack_packet = create_packet(
-                    MessageType.ACK,
-                    PEER_ID,
-                    seq_num
-                )
-
-                sock.sendto(ack_packet, address)
-
-                message = payload.decode("utf-8")
-
-                with message_lock:
-                    expected = expected_sequences.get(sender_id, 1)
-
-                    if seq_num >= expected:
-                        if sender_id not in received_messages:
-                            received_messages[sender_id] = {}
-
-                        received_messages[sender_id][seq_num] = message
-
-                    # Display messages in sequence order
-                    while (
-                        sender_id in received_messages
-                        and expected in received_messages[sender_id]
-                    ):
-                        text = received_messages[sender_id].pop(expected)
-
-                        print(
-                            f"\nMessage from Peer {sender_id}: {text}"
-                        )
-
-                        expected += 1
-
-                    expected_sequences[sender_id] = expected
-
-        except socket.timeout:
-            continue
-
-        except (ValueError, UnicodeDecodeError):
-            continue
-
-        except OSError:
-            if stop_event.is_set():
-                break
-
-
-def send_reliably(sock, peer_id, peer, message):
-
-    with sequence_lock:
-        seq_num = send_sequences.get(peer_id, 0) + 1
-
-    event = threading.Event()
-
-    with ack_lock:
-        ack_events[(peer_id, seq_num)] = event
-
-    packet = create_packet(
-        MessageType.CHAT,
-        PEER_ID,
-        seq_num,
-        message.encode("utf-8")
-    )
-
-    success = False
-
-    try:
-        for attempt in range(MAX_RETRIES):
-
-            sock.sendto(
-                packet,
-                (peer["ip"], peer["port"])
-            )
-
-            print(
-                f"Sending to {peer_id} "
-                f"(attempt {attempt + 1}/{MAX_RETRIES})"
-            )
-
-            if event.wait(ACK_TIMEOUT):
-                success = True
-                break
-
-        if success:
-            with sequence_lock:
-                send_sequences[peer_id] = seq_num
-
-            print(f"Message delivered to peer {peer_id}.")
-
-        else:
-            print(f"Delivery failed: peer {peer_id} did not ACK.")
-
-    finally:
-        with ack_lock:
-            ack_events.pop((peer_id, seq_num), None)
-
-    return success
-
-
-def send_message(sock, peer_id, message):
-    active_peers = get_peers()
-
-    if peer_id not in active_peers:
-        print("Peer not found or disconnected.")
-        return
-
-    send_reliably(
-        sock,
-        peer_id,
-        active_peers[peer_id],
-        message
-    )
-
-def send_group_message(sock, message):
-    active_peers = get_peers()
-
-    if not active_peers:
-        print("No peers available.")
-        return
-
-    successful = 0
-
-    for peer_id, peer in active_peers.items():
-
-        if send_reliably(sock, peer_id, peer, message):
-            successful += 1
-
-    print(
-        f"Group message delivered to "
-        f"{successful}/{len(active_peers)} peers."
-    )
+def get_active_peers():
+    with peers_lock:
+        return {
+            peer_id: details.copy()
+            for peer_id, details in peers.items()
+        }
