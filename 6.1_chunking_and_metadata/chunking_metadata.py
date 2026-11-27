@@ -95,9 +95,13 @@ class ChunkFragment:
         """Deserialise from wire bytes (file_id must be provided externally)."""
         if len(data) < _FRAG_HEADER_SIZE:
             raise ValueError("Datagram too short to contain a fragment header")
-        _prefix, chunk_index, frag_index, frag_count = struct.unpack_from(
+        prefix, chunk_index, frag_index, frag_count = struct.unpack_from(
             _FRAG_HEADER_FMT, data, 0
         )
+
+        if prefix != file_id[:8].encode("ascii"):
+            raise ValueError("Fragment file ID does not match manifest")
+
         payload = data[_FRAG_HEADER_SIZE:]
         return cls(
             file_id=file_id,
