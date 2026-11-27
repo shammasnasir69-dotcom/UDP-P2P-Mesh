@@ -67,7 +67,7 @@ def announce_peer(sock, peer_port):
 def receive_peers(sock):
     while not stop_event.is_set():
         try:
-            packet, address = sock.recvfrom(2048)
+            packet, address = sock.recvfrom(65507)
 
             msg_type, sender_id, seq_num, payload = parse_packet(packet)
 
@@ -191,14 +191,15 @@ def create_peer_socket(peer_port):
     return sock
 
 
-def receive_messages(sock):
+
+def receive_messages(sock, file_handler=None):
     while not stop_event.is_set():
         try:
-            packet, address = sock.recvfrom(2048)
+            packet, address = sock.recvfrom(65507)
 
             msg_type, sender_id, seq_num, payload = parse_packet(packet)
 
-            # Handle acknowledgements
+            # Handle chat acknowledgements
             if msg_type == MessageType.ACK:
                 with ack_lock:
                     event = ack_events.get((sender_id, seq_num))
@@ -209,7 +210,6 @@ def receive_messages(sock):
             # Handle chat messages
             elif msg_type == MessageType.CHAT:
 
-                # Send ACK, including for duplicate messages
                 ack_packet = create_packet(
                     MessageType.ACK,
                     PEER_ID,
@@ -229,7 +229,6 @@ def receive_messages(sock):
 
                         received_messages[sender_id][seq_num] = message
 
-                    # Display messages in sequence order
                     while (
                         sender_id in received_messages
                         and expected in received_messages[sender_id]
@@ -244,6 +243,17 @@ def receive_messages(sock):
 
                     expected_sequences[sender_id] = expected
 
+            # Handle file-sharing messages
+            elif file_handler is not None:
+                file_handler(
+                    msg_type,
+                    sender_id,
+                    seq_num,
+                    payload,
+                    address,
+                    sock
+                )
+
         except socket.timeout:
             continue
 
@@ -253,6 +263,7 @@ def receive_messages(sock):
         except OSError:
             if stop_event.is_set():
                 break
+
 
 
 def send_reliably(sock, peer_id, peer, message):
