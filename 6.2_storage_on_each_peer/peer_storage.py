@@ -35,6 +35,7 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -63,6 +64,10 @@ class PeerStore:
     """
     Local chunk store for one peer.
 
+    Thread-safe: a per-instance RLock serialises all index reads and writes
+    so that concurrent ThreadPoolExecutor workers (§6.4) can safely call
+    store_chunk(), has_chunk(), and delete_chunk() on the same store.
+
     Layout inside *storage_dir*:
         chunks/                   ← raw chunk binary files
             <file_id>_<idx>.chunk
@@ -76,12 +81,13 @@ class PeerStore:
         self._chunks    = self._root / "chunks"
         self._manifests = self._root / "manifests"
         self._index_path = self._root / "index.json"
+        self._lock      = threading.RLock()   # protects _index + disk writes
 
         self._chunks.mkdir(parents=True, exist_ok=True)
         self._manifests.mkdir(parents=True, exist_ok=True)
         self._index: dict[str, list[int]] = self._load_index()
 
-    # ── Index helpers ─────────────────────────────────────────────────────────
+    # ── Index helpers (all called under self._lock) ───────────────────────────
     def _load_index(self) -> dict[str, list[int]]:
         if self._index_path.is_file():
             try:
@@ -92,12 +98,14 @@ class PeerStore:
         return {}
 
     def _save_index(self) -> None:
+        """Must be called while self._lock is already held."""
         tmp = self._index_path.with_suffix(".json.tmp")
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(self._index, fh, indent=2)
-        tmp.replace(self._index_path)   # atomic rename
+        tmp.replace(self._index_path)   # atomic rename on POSIX; best-effort on Win
 
     def _index_add(self, file_id: str, chunk_index: int) -> None:
+        """Must be called while self._lock is already held."""
         lst = self._index.setdefault(file_id, [])
         if chunk_index not in lst:
             lst.append(chunk_index)
@@ -105,6 +113,7 @@ class PeerStore:
             self._save_index()
 
     def _index_remove(self, file_id: str, chunk_index: int) -> None:
+        """Must be called while self._lock is already held."""
         lst = self._index.get(file_id, [])
         if chunk_index in lst:
             lst.remove(chunk_index)
@@ -116,7 +125,7 @@ class PeerStore:
     def _chunk_path(self, file_id: str, chunk_index: int) -> Path:
         return self._chunks / _chunk_filename(file_id, chunk_index)
 
-    # ── Core operations ───────────────────────────────────────────────────────
+    # ── Core operations (all thread-safe via self._lock) ─────────────────────
     def store_chunk(
         self,
         file_id:       str,
@@ -127,11 +136,14 @@ class PeerStore:
         """
         Persist *data* as chunk *chunk_index* of *file_id*.
 
+        Thread-safe: the index update and disk rename are serialised by
+        self._lock so concurrent workers do not collide on index.json.
+
         Steps:
           1. Compute SHA-256 of *data*.
           2. Reject (return False) if it does not match *expected_hash*.
-          3. Write to disk atomically (temp file → rename).
-          4. Update the in-memory index and persist it.
+          3. Write chunk bytes to disk atomically (temp file → rename).
+          4. Under self._lock: update the in-memory index and persist it.
 
         Returns True on success, False if the hash check fails.
         """
@@ -144,6 +156,7 @@ class PeerStore:
             return False
 
         dest = self._chunk_path(file_id, chunk_index)
+        # Write chunk file outside the lock (large I/O, no index contention)
         tmp  = dest.with_suffix(".chunk.tmp")
         try:
             with open(tmp, "wb") as fh:
@@ -155,7 +168,9 @@ class PeerStore:
                 tmp.unlink(missing_ok=True)
             return False
 
-        self._index_add(file_id, chunk_index)
+        # Update index under lock (protects index.json from concurrent writes)
+        with self._lock:
+            self._index_add(file_id, chunk_index)
         return True
 
     def load_chunk(self, file_id: str, chunk_index: int) -> bytes:
@@ -173,11 +188,10 @@ class PeerStore:
             return fh.read()
 
     def has_chunk(self, file_id: str, chunk_index: int) -> bool:
-        """Return True if this peer holds the chunk (index + file check)."""
-        return (
-            chunk_index in self._index.get(file_id, [])
-            and self._chunk_path(file_id, chunk_index).is_file()
-        )
+        """Return True if this peer holds the chunk (index + file check). Thread-safe."""
+        with self._lock:
+            in_index = chunk_index in self._index.get(file_id, [])
+        return in_index and self._chunk_path(file_id, chunk_index).is_file()
 
     def delete_chunk(self, file_id: str, chunk_index: int) -> bool:
         """
@@ -185,13 +199,14 @@ class PeerStore:
         Only call this after the new replica holder has confirmed storage
         (CHUNK_STORED), never before.
 
-        Returns True if the chunk was present and deleted.
+        Returns True if the chunk was present and deleted. Thread-safe.
         """
         path = self._chunk_path(file_id, chunk_index)
         if not path.is_file():
             return False
         path.unlink()
-        self._index_remove(file_id, chunk_index)
+        with self._lock:
+            self._index_remove(file_id, chunk_index)
         return True
 
     def verify_chunk(self, file_id: str, chunk_index: int, expected_hash: str) -> bool:
