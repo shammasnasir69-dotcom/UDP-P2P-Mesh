@@ -18,6 +18,8 @@ ack_lock = threading.Lock()
 
 send_sequences = {}
 sequence_lock = threading.Lock()
+send_locks = {}
+pending_messages = {}
 
 expected_sequences = {}
 received_messages = {}
@@ -267,55 +269,63 @@ def receive_messages(sock, file_handler=None):
 
 
 def send_reliably(sock, peer_id, peer, message):
-
     with sequence_lock:
-        seq_num = send_sequences.get(peer_id, 0) + 1
+        peer_lock = send_locks.setdefault(peer_id, threading.Lock())
 
-    event = threading.Event()
+    with peer_lock:
+        while True:
+            with sequence_lock:
+                pending = pending_messages.get(peer_id)
 
-    with ack_lock:
-        ack_events[(peer_id, seq_num)] = event
+                if pending is None:
+                    seq_num = send_sequences.get(peer_id, 0) + 1
+                    pending = (seq_num, message)
+                    pending_messages[peer_id] = pending
 
-    packet = create_packet(
-        MessageType.CHAT,
-        PEER_ID,
-        seq_num,
-        message.encode("utf-8")
-    )
+            seq_num, pending_message = pending
+            event = threading.Event()
 
-    success = False
+            with ack_lock:
+                ack_events[(peer_id, seq_num)] = event
 
-    try:
-        for attempt in range(MAX_RETRIES):
-
-            sock.sendto(
-                packet,
-                (peer["ip"], peer["port"])
+            packet = create_packet(
+                MessageType.CHAT,
+                PEER_ID,
+                seq_num,
+                pending_message.encode("utf-8")
             )
 
-            print(
-                f"Sending to {peer_id} "
-                f"(attempt {attempt + 1}/{MAX_RETRIES})"
-            )
+            success = False
 
-            if event.wait(ACK_TIMEOUT):
-                success = True
-                break
+            try:
+                for attempt in range(MAX_RETRIES):
+                    sock.sendto(packet, (peer["ip"], peer["port"]))
 
-        if success:
+                    print(
+                        f"Sending to {peer_id} "
+                        f"(attempt {attempt + 1}/{MAX_RETRIES})"
+                    )
+
+                    if event.wait(ACK_TIMEOUT):
+                        success = True
+                        break
+
+            finally:
+                with ack_lock:
+                    ack_events.pop((peer_id, seq_num), None)
+
+            if not success:
+                print(f"Delivery failed: peer {peer_id} did not ACK.")
+                return False
+
             with sequence_lock:
                 send_sequences[peer_id] = seq_num
+                pending_messages.pop(peer_id, None)
 
             print(f"Message delivered to peer {peer_id}.")
 
-        else:
-            print(f"Delivery failed: peer {peer_id} did not ACK.")
-
-    finally:
-        with ack_lock:
-            ack_events.pop((peer_id, seq_num), None)
-
-    return success
+            if pending_message == message:
+                return True
 
 
 def send_message(sock, peer_id, message):
