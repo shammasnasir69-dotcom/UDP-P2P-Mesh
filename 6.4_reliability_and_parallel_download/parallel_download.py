@@ -151,6 +151,7 @@ class SimulatedPeer:
         chunk_index: int,
         transfer_id: int,
         expected_hash: str,
+        retry_counter: Optional[List[int]] = None,
     ) -> Optional[bytes]:
         """
         Serve chunk *chunk_index* of *file_id* to the requester.
@@ -196,6 +197,8 @@ class SimulatedPeer:
             for _attempt in range(MAX_RETRIES):
                 for frag in frags:
                     if frag.frag_index not in received_indices:
+                        if retry_counter is not None:
+                            retry_counter[0] += 1
                         if random.random() >= self._loss_rate:
                             surviving.append(frag)
                             received_indices.add(frag.frag_index)
@@ -298,12 +301,17 @@ class ChunkWorker:
                 self.chunk_index, source.peer_id, self.transfer_id,
             )
             try:
+                retry_counter = [0]
+
                 data = source.fetch_chunk(
-                    file_id      = self.file_id,
-                    chunk_index  = self.chunk_index,
-                    transfer_id  = self.transfer_id,
-                    expected_hash= self.expected_hash,
+                    file_id       = self.file_id,
+                    chunk_index   = self.chunk_index,
+                    transfer_id   = self.transfer_id,
+                    expected_hash = self.expected_hash,
+                    retry_counter = retry_counter,
                 )
+
+                retransmissions += retry_counter[0]
             except Exception as exc:
                 log.warning(
                     "[Worker] chunk %d peer %d raised: %s",
@@ -742,26 +750,49 @@ if __name__ == "__main__":
         "Dead peer 1 should not appear in peer_map"
     print("[6.4] ✓ Failover to surviving replica confirmed")
 
-    # ── 8. Packet-loss test (10%) ─────────────────────────────────────────────
-    print("\n[6.4] Packet-loss test: 10% loss on all peers …")
-    for sp in sim_peers.values():
-        sp._loss_rate = 0.10
+    # ── 8. Packet-loss benchmark ─────────────────────────────
+    print("\n[6.4] Packet-loss benchmark")
 
-    local_store3 = PeerStore(base_tmp / "downloader3")
-    scheduler3   = DownloadScheduler(
-        manifest    = manifest,
-        sim_peers   = sim_peers,
-        local_store = local_store3,
-        output_dir  = base_tmp / "output3",
-    )
-    result3 = scheduler3.download()
-    result3.print_summary()
+    for loss_rate in (0.0, 0.05, 0.10):
+        measurements = []
 
-    assert result3.success,      "Download should complete despite 10% packet loss"
-    assert result3.full_hash_ok, "SHA-256 should match despite 10% packet loss"
-    print("[6.4] ✓ Completed with 10% simulated packet loss")
+        for run in range(3):
+            for sp in sim_peers.values():
+                sp._loss_rate = loss_rate
 
-    # ── Clean up ──────────────────────────────────────────────────────────────
-    tmp_file.unlink()
-    shutil.rmtree(base_tmp)
-    print("\n[6.4] All checks passed ✓")
+            local_store = PeerStore(
+                base_tmp / f"benchmark_{int(loss_rate * 100)}_{run}"
+            )
+
+            scheduler = DownloadScheduler(
+                manifest=manifest,
+                sim_peers=sim_peers,
+                local_store=local_store,
+                output_dir=base_tmp / f"benchmark_output_{int(loss_rate * 100)}_{run}",
+            )
+
+            result = scheduler.download()
+
+            assert result.success and result.full_hash_ok, (
+                f"Benchmark failed at {loss_rate * 100:.0f}% loss, run {run + 1}"
+            )
+
+            measurements.append(result.stats)
+
+        avg_time = sum(x["elapsed_s"] for x in measurements) / 3
+        avg_throughput = sum(x["throughput_mbps"] for x in measurements) / 3
+        avg_retransmissions = sum(
+            x["total_retransmissions"] for x in measurements
+        ) / 3
+
+        print(
+            f"Loss: {loss_rate * 100:>4.0f}% | "
+            f"Avg time: {avg_time:.3f}s | "
+            f"Avg throughput: {avg_throughput:.4f} MB/s | "
+            f"Avg retransmissions: {avg_retransmissions:.2f}"
+        )
+
+# Clean up temporary files
+tmp_file.unlink()
+shutil.rmtree(base_tmp)
+print("\n[6.4] All checks passed")
