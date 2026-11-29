@@ -1,0 +1,715 @@
+"""
+6.5 – New Peers and Departures
+================================
+Implements the join-sync and departure-replication logic described in §6.5
+of the project document.
+
+Spec (§6.5):
+─────────────────────────────────────────────────────────────────────────────
+  JOIN:
+    1. Send the new peer the file metadata (FileManifest) for every known file.
+    2. Compute which chunks belong to the new peer under the updated placement.
+    3. Transfer those chunks to the new peer (using the §6.4 DownloadScheduler
+       protocol: CHUNK_STORE → CHUNK_STORED confirmation).
+    4. Only after the new peer confirms durable storage, remove any surplus old
+       replica (confirm-before-delete rule from §6.3).
+
+  LEAVE:
+    1. When a peer leaves (graceful or detected via timeout), identify every
+       chunk that now has fewer than REPLICATION_FACTOR holders.
+    2. If at least REPLICATION_FACTOR eligible peers remain, copy each
+       under-replicated chunk from a surviving holder to a new holder.
+    3. If fewer than REPLICATION_FACTOR eligible peers remain, mark affected
+       chunks as under-replicated and report – do not hang.
+
+Design:
+─────────────────────────────────────────────────────────────────────────────
+  JoinSyncManager   – orchestrates a new peer joining the mesh.
+  DepartureManager  – orchestrates the departure of one or more peers.
+
+Both classes operate on in-process PeerStore objects and SimulatedPeer objects
+(from §6.4) so they can be unit-tested without real sockets.  In real
+integration, replace the _transfer_chunk() helper with Shammas's UDP transport.
+
+Public API
+──────────
+  JoinSyncManager(all_manifests, peer_stores, sim_peers, peers_before, peers_after)
+      .sync_new_peer(new_peer_dict)  → JoinSyncResult
+
+  DepartureManager(all_manifests, peer_stores, sim_peers, current_peers)
+      .handle_departure(leaving_peer_id)  → DepartureResult
+
+  JoinSyncResult
+      .chunks_sent      → int
+      .chunks_confirmed → int
+      .chunks_deleted   → int    (old surplus replicas removed)
+      .under_replicated → list[tuple[str, int]]  (file_id, chunk_index)
+      .elapsed_s        → float
+
+  DepartureResult
+      .chunks_recovered    → int
+      .under_replicated    → list[tuple[str, int]]
+      .elapsed_s           → float
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import shutil
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import sys
+sys.path.insert(0, str(Path(__file__).parent.parent / "6.1_chunking_and_metadata"))
+sys.path.insert(0, str(Path(__file__).parent.parent / "6.2_storage_on_each_peer"))
+sys.path.insert(0, str(Path(__file__).parent.parent / "6.3_replica_placement"))
+sys.path.insert(0, str(Path(__file__).parent.parent / "6.4_reliability_and_parallel_download"))
+
+from chunking_metadata import FileManifest, iter_chunks, CHUNK_SIZE   # noqa: E402
+from peer_storage import PeerStore                                      # noqa: E402
+from replica_placement import ReplicaPlanner, REPLICATION_FACTOR       # noqa: E402
+from parallel_download import SimulatedPeer, DownloadScheduler         # noqa: E402
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+log = logging.getLogger("6.5.peer_lifecycle")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+
+
+# ── JoinSyncResult ────────────────────────────────────────────────────────────
+@dataclass
+class JoinSyncResult:
+    """
+    Summary of a new-peer join synchronisation.
+
+    Attributes
+    ----------
+    chunks_sent      : number of chunk transfers initiated toward the new peer.
+    chunks_confirmed : number of chunks the new peer confirmed (CHUNK_STORED).
+    chunks_deleted   : old surplus replicas removed after confirmation.
+    under_replicated : (file_id, chunk_index) pairs that could not be synced.
+    elapsed_s        : wall-clock seconds for the whole sync.
+    """
+    chunks_sent:      int   = 0
+    chunks_confirmed: int   = 0
+    chunks_deleted:   int   = 0
+    under_replicated: List[Tuple[str, int]] = field(default_factory=list)
+    elapsed_s:        float = 0.0
+
+    def print_summary(self) -> None:
+        print("\n" + "=" * 60)
+        print("  Join Sync Summary")
+        print(f"  Chunks sent      : {self.chunks_sent}")
+        print(f"  Chunks confirmed : {self.chunks_confirmed}")
+        print(f"  Old replicas del.: {self.chunks_deleted}")
+        if self.under_replicated:
+            print(f"  Under-replicated : {len(self.under_replicated)} chunk(s)")
+            for fid, cidx in self.under_replicated:
+                print(f"    {fid[:12]}…[{cidx}]")
+        else:
+            print("  Under-replicated : 0")
+        print(f"  Elapsed          : {self.elapsed_s:.2f} s")
+        print("=" * 60 + "\n")
+
+
+# ── DepartureResult ───────────────────────────────────────────────────────────
+@dataclass
+class DepartureResult:
+    """
+    Summary of a peer departure and the subsequent re-replication.
+
+    Attributes
+    ----------
+    chunks_recovered    : chunks successfully re-replicated to a new holder.
+    under_replicated    : (file_id, chunk_index) pairs that remain under-replicated
+                          because fewer than REPLICATION_FACTOR peers are available.
+    elapsed_s           : wall-clock seconds.
+    """
+    chunks_recovered:  int   = 0
+    under_replicated:  List[Tuple[str, int]] = field(default_factory=list)
+    elapsed_s:         float = 0.0
+
+    def print_summary(self) -> None:
+        print("\n" + "=" * 60)
+        print("  Departure Summary")
+        print(f"  Chunks recovered : {self.chunks_recovered}")
+        if self.under_replicated:
+            print(f"  Under-replicated : {len(self.under_replicated)} chunk(s)")
+            for fid, cidx in self.under_replicated:
+                print(f"    {fid[:12]}…[{cidx}]")
+        else:
+            print("  Under-replicated : 0")
+        print(f"  Elapsed          : {self.elapsed_s:.2f} s")
+        print("=" * 60 + "\n")
+
+
+# ── Shared internal helpers ───────────────────────────────────────────────────
+
+def _transfer_chunk(
+    file_id:       str,
+    chunk_index:   int,
+    expected_hash: str,
+    source_store:  PeerStore,
+    dest_store:    PeerStore,
+) -> bool:
+    """
+    Copy one chunk from *source_store* to *dest_store*, verifying the hash.
+
+    This is the in-process equivalent of the CHUNK_STORE / CHUNK_STORED
+    protocol exchange.  Replace with Shammas's UDP CHUNK_STORE call in
+    real integration.
+
+    Returns True on success (simulates CHUNK_STORED confirmation).
+    """
+    try:
+        data = source_store.load_chunk(file_id, chunk_index)
+    except FileNotFoundError:
+        log.warning(
+            "[Transfer] chunk %d of %s not found in source store",
+            chunk_index, file_id[:12],
+        )
+        return False
+
+    # Verify at source (integrity check)
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected_hash:
+        log.error(
+            "[Transfer] chunk %d source hash mismatch – skipping",
+            chunk_index,
+        )
+        return False
+
+    # Store at destination (simulates CHUNK_STORED confirmation)
+    ok = dest_store.store_chunk(file_id, chunk_index, data, expected_hash)
+    if ok:
+        log.info(
+            "[Transfer] chunk %d of %s … → dest store ✓",
+            chunk_index, file_id[:12],
+        )
+    return ok
+
+
+# ── JoinSyncManager ───────────────────────────────────────────────────────────
+class JoinSyncManager:
+    """
+    Coordinates the metadata and chunk transfer needed when a new peer joins.
+
+    Protocol (§6.5 JOIN):
+      1. Push every known FileManifest to the new peer's store.
+      2. Compute new_peer's chunk assignments using the UPDATED peer list.
+      3. For each assigned chunk:
+           a. Find a current holder (from old_peers).
+           b. Transfer the chunk: source → new_peer (CHUNK_STORE).
+           c. Wait for confirmation (CHUNK_STORED) → store_chunk returns True.
+           d. Only after confirmation: remove the now-surplus old replica.
+      4. Record any chunk that cannot be sourced (unavailable).
+
+    Parameters
+    ----------
+    all_manifests : list of FileManifest objects known to the mesh.
+    peer_stores   : dict[peer_id → PeerStore] for all existing peers.
+    peers_before  : peer dict list BEFORE the new peer joined.
+    peers_after   : peer dict list AFTER the new peer joined.
+                    Must include the new peer.
+    """
+
+    def __init__(
+        self,
+        all_manifests: List[FileManifest],
+        peer_stores:   Dict[int, PeerStore],
+        peers_before:  List[dict],
+        peers_after:   List[dict],
+    ) -> None:
+        self._manifests    = all_manifests
+        self._stores       = peer_stores
+        self._peers_before = peers_before
+        self._peers_after  = peers_after
+
+    def sync_new_peer(self, new_peer_dict: dict) -> JoinSyncResult:
+        """
+        Execute the full join sync for *new_peer_dict* and return a summary.
+
+        The new peer's PeerStore must already be in self._stores under its
+        peer_id before calling this method.
+        """
+        t0 = time.monotonic()
+        new_pid  = new_peer_dict["peer_id"]
+        new_store = self._stores.get(new_pid)
+        if new_store is None:
+            raise ValueError(
+                f"No PeerStore registered for new peer {new_pid}. "
+                "Add it to peer_stores before calling sync_new_peer()."
+            )
+
+        result = JoinSyncResult()
+
+        # Planners for before and after
+        # (old planner needs ≥2 peers; if peers_before < 2 we still need to handle)
+        try:
+            old_planner = ReplicaPlanner(self._peers_before)
+        except ValueError:
+            old_planner = None
+
+        new_planner = ReplicaPlanner(self._peers_after)
+
+        # Build a map of old-peer stores for quick lookup
+        old_peer_ids = {p["peer_id"] for p in self._peers_before}
+
+        for manifest in self._manifests:
+            log.info(
+                "[JoinSync] Syncing file %s (%d chunks) to new peer %d",
+                manifest.file_id[:12], manifest.chunk_count, new_pid,
+            )
+
+            # 1. Push manifest metadata to new peer
+            new_store.store_manifest(manifest)
+            log.info("[JoinSync] Manifest pushed to peer %d ✓", new_pid)
+
+            # 2. Determine ALL chunks that need re-placement under the new peer list.
+            # This includes chunks assigned to the new peer AND chunks whose
+            # existing holders change due to the reshuffling.
+            # Strategy: for every chunk, compare old holders vs new holders.
+            #   - new_holders that don't have the chunk yet → need a transfer TO them
+            #   - old_holders that are no longer in new_holders → surplus (delete after)
+
+            for chunk_idx in range(manifest.chunk_count):
+                old_holders_list = (
+                    old_planner.assign(chunk_idx) if old_planner is not None else []
+                )
+                new_holders_list = new_planner.assign(chunk_idx)
+
+                old_holder_ids = {h["peer_id"] for h in old_holders_list}
+                new_holder_ids = {h["peer_id"] for h in new_holders_list}
+
+                # Peers that need the chunk but don't have it yet
+                need_chunk = [
+                    h for h in new_holders_list
+                    if h["peer_id"] not in old_holder_ids
+                    or not self._stores.get(h["peer_id"], None)
+                    or not self._stores[h["peer_id"]].has_chunk(manifest.file_id, chunk_idx)
+                ]
+
+                if not need_chunk:
+                    # All new holders already have the chunk — nothing to do
+                    continue
+
+                # Find a source: a peer that currently holds the chunk and is still alive
+                source_pid: Optional[int] = None
+                for holder in old_holders_list:
+                    hpid = holder["peer_id"]
+                    if (
+                        hpid in self._stores
+                        and self._stores[hpid].has_chunk(manifest.file_id, chunk_idx)
+                    ):
+                        source_pid = hpid
+                        break
+
+                if source_pid is None:
+                    log.error(
+                        "[JoinSync] chunk %d of %s has no reachable source",
+                        chunk_idx, manifest.file_id[:12],
+                    )
+                    result.under_replicated.append((manifest.file_id, chunk_idx))
+                    continue
+
+                # Transfer to each peer that needs it
+                for dest_peer in need_chunk:
+                    dest_pid = dest_peer["peer_id"]
+                    if dest_pid not in self._stores:
+                        log.error(
+                            "[JoinSync] dest peer %d has no registered store", dest_pid
+                        )
+                        result.under_replicated.append((manifest.file_id, chunk_idx))
+                        continue
+
+                    result.chunks_sent += 1
+                    ok = _transfer_chunk(
+                        file_id       = manifest.file_id,
+                        chunk_index   = chunk_idx,
+                        expected_hash = manifest.chunk_hashes[chunk_idx],
+                        source_store  = self._stores[source_pid],
+                        dest_store    = self._stores[dest_pid],
+                    )
+
+                    if ok:
+                        result.chunks_confirmed += 1
+                        log.info(
+                            "[JoinSync] chunk %d confirmed at peer %d (CHUNK_STORED ✓)",
+                            chunk_idx, dest_pid,
+                        )
+                    else:
+                        log.error(
+                            "[JoinSync] chunk %d transfer to peer %d FAILED",
+                            chunk_idx, dest_pid,
+                        )
+                        result.under_replicated.append((manifest.file_id, chunk_idx))
+
+                # 3d. Remove surplus old replicas ONLY after all new holders confirmed.
+                # Surplus = old holders that are no longer in new_holder_ids.
+                # Only safe if at least REPLICATION_FACTOR holders now exist.
+                current_holders = [
+                    pid for pid in list(old_holder_ids) + list(new_holder_ids)
+                    if self._stores.get(pid)
+                    and self._stores[pid].has_chunk(manifest.file_id, chunk_idx)
+                ]
+                if len(current_holders) > REPLICATION_FACTOR:
+                    surplus_pids = [
+                        h["peer_id"] for h in old_holders_list
+                        if h["peer_id"] not in new_holder_ids
+                        and h["peer_id"] in self._stores
+                    ]
+                    for hpid in surplus_pids:
+                        deleted = self._stores[hpid].delete_chunk(
+                            manifest.file_id, chunk_idx
+                        )
+                        if deleted:
+                            result.chunks_deleted += 1
+                            log.info(
+                                "[JoinSync] surplus replica of chunk %d deleted from peer %d ✓",
+                                chunk_idx, hpid,
+                            )
+
+        result.elapsed_s = time.monotonic() - t0
+        log.info(
+            "[JoinSync] Done. sent=%d confirmed=%d deleted=%d under_rep=%d",
+            result.chunks_sent,
+            result.chunks_confirmed,
+            result.chunks_deleted,
+            len(result.under_replicated),
+        )
+        return result
+
+
+# ── DepartureManager ──────────────────────────────────────────────────────────
+class DepartureManager:
+    """
+    Coordinates re-replication after a peer leaves (graceful or crash-detected).
+
+    Protocol (§6.5 LEAVE):
+      1. Remove *leaving_peer_id* from the peer list.
+      2. For every file, find chunks that are now under-replicated
+         (fewer than REPLICATION_FACTOR distinct holders that are still alive).
+      3. For each under-replicated chunk:
+           a. Find a surviving holder.
+           b. Find a surviving peer that does NOT already hold the chunk.
+           c. Transfer: survivor → new_holder (CHUNK_STORE / CHUNK_STORED).
+      4. If fewer than REPLICATION_FACTOR peers remain, mark as under-replicated
+         and report – never hang.
+
+    Parameters
+    ----------
+    all_manifests  : list of FileManifest objects known to the mesh.
+    peer_stores    : dict[peer_id → PeerStore] for ALL peers (including leaving).
+    current_peers  : peer dict list BEFORE the departure.
+    """
+
+    def __init__(
+        self,
+        all_manifests: List[FileManifest],
+        peer_stores:   Dict[int, PeerStore],
+        current_peers: List[dict],
+    ) -> None:
+        self._manifests     = all_manifests
+        self._stores        = peer_stores
+        self._current_peers = current_peers
+
+    def handle_departure(self, leaving_peer_id: int) -> DepartureResult:
+        """
+        Handle the departure of *leaving_peer_id* and return a summary.
+
+        The store for *leaving_peer_id* remains in self._stores for sourcing
+        chunks that might not yet be on surviving peers, but it will not be
+        assigned new chunks and will be excluded from new placements.
+        """
+        t0  = time.monotonic()
+        res = DepartureResult()
+
+        # Build surviving peer list (excluding the leaving peer)
+        surviving_peers = [
+            p for p in self._current_peers if p["peer_id"] != leaving_peer_id
+        ]
+        surviving_ids = {p["peer_id"] for p in surviving_peers}
+
+        log.info(
+            "[Departure] Peer %d leaving.  Surviving peers: %s",
+            leaving_peer_id, sorted(surviving_ids),
+        )
+
+        if len(surviving_peers) < REPLICATION_FACTOR:
+            log.warning(
+                "[Departure] Only %d peer(s) remain – cannot maintain %d replicas",
+                len(surviving_peers), REPLICATION_FACTOR,
+            )
+            # Mark ALL chunks as under-replicated
+            for manifest in self._manifests:
+                for idx in range(manifest.chunk_count):
+                    res.under_replicated.append((manifest.file_id, idx))
+            res.elapsed_s = time.monotonic() - t0
+            return res
+
+        # We have enough surviving peers for new placement
+        new_planner = ReplicaPlanner(surviving_peers)
+
+        for manifest in self._manifests:
+            log.info(
+                "[Departure] Checking file %s (%d chunks)",
+                manifest.file_id[:12], manifest.chunk_count,
+            )
+
+            for chunk_idx in range(manifest.chunk_count):
+                # Who SHOULD hold this chunk in the new placement?
+                new_holders     = new_planner.assign(chunk_idx)
+                new_holder_ids  = {h["peer_id"] for h in new_holders}
+
+                # Who ACTUALLY holds it right now (alive peers only)?
+                actual_holders  = [
+                    pid for pid in surviving_ids
+                    if self._stores.get(pid) is not None
+                    and self._stores[pid].has_chunk(manifest.file_id, chunk_idx)
+                ]
+
+                if len(actual_holders) >= REPLICATION_FACTOR:
+                    # Enough copies already – nothing to do
+                    continue
+
+                # Under-replicated: need to copy to a new_holder that lacks it
+                log.info(
+                    "[Departure] chunk %d of %s under-replicated "
+                    "(actual=%d, need=%d). Re-replicating …",
+                    chunk_idx, manifest.file_id[:12],
+                    len(actual_holders), REPLICATION_FACTOR,
+                )
+
+                # Find a surviving source
+                source_pid: Optional[int] = None
+                # First try surviving holders
+                for pid in actual_holders:
+                    if self._stores.get(pid) is not None:
+                        source_pid = pid
+                        break
+                # Fallback: try leaving peer's store (data may still be accessible)
+                if source_pid is None:
+                    leaving_store = self._stores.get(leaving_peer_id)
+                    if leaving_store and leaving_store.has_chunk(
+                        manifest.file_id, chunk_idx
+                    ):
+                        source_pid = leaving_peer_id
+                        log.info(
+                            "[Departure] Using leaving peer %d as source for chunk %d",
+                            leaving_peer_id, chunk_idx,
+                        )
+
+                if source_pid is None:
+                    log.error(
+                        "[Departure] chunk %d of %s has NO available source – "
+                        "UNAVAILABLE",
+                        chunk_idx, manifest.file_id[:12],
+                    )
+                    res.under_replicated.append((manifest.file_id, chunk_idx))
+                    continue
+
+                # Find a target: a new_holder that doesn't have the chunk yet
+                target_pid: Optional[int] = None
+                for h in new_holders:
+                    hpid = h["peer_id"]
+                    if hpid in surviving_ids and not (
+                        self._stores.get(hpid)
+                        and self._stores[hpid].has_chunk(manifest.file_id, chunk_idx)
+                    ):
+                        target_pid = hpid
+                        break
+
+                # If all new_holders already have it, nothing to do
+                if target_pid is None:
+                    log.info(
+                        "[Departure] chunk %d already on all required new holders",
+                        chunk_idx,
+                    )
+                    continue
+
+                # Transfer source → target
+                ok = _transfer_chunk(
+                    file_id       = manifest.file_id,
+                    chunk_index   = chunk_idx,
+                    expected_hash = manifest.chunk_hashes[chunk_idx],
+                    source_store  = self._stores[source_pid],
+                    dest_store    = self._stores[target_pid],
+                )
+
+                if ok:
+                    res.chunks_recovered += 1
+                    log.info(
+                        "[Departure] chunk %d recovered: peer %d → peer %d ✓",
+                        chunk_idx, source_pid, target_pid,
+                    )
+                else:
+                    log.error(
+                        "[Departure] chunk %d transfer FAILED (src=%d dst=%d)",
+                        chunk_idx, source_pid, target_pid,
+                    )
+                    res.under_replicated.append((manifest.file_id, chunk_idx))
+
+        res.elapsed_s = time.monotonic() - t0
+        log.info(
+            "[Departure] Done. recovered=%d under_replicated=%d",
+            res.chunks_recovered, len(res.under_replicated),
+        )
+        return res
+
+
+# ── CLI smoke-test ────────────────────────────────────────────────────────────
+if __name__ == "__main__":
+    import random
+
+    print("=" * 60)
+    print("  §6.5 New Peers and Departures – smoke test")
+    print("=" * 60)
+
+    sys.path.insert(0, str(Path(__file__).parent.parent / "6.1_chunking_and_metadata"))
+    sys.path.insert(0, str(Path(__file__).parent.parent / "6.2_storage_on_each_peer"))
+    sys.path.insert(0, str(Path(__file__).parent.parent / "6.3_replica_placement"))
+
+    from chunking_metadata import split_file, CHUNK_SIZE, iter_chunks
+    from peer_storage import PeerStore
+    from replica_placement import ReplicaPlanner
+
+    base_tmp = Path(tempfile.mkdtemp(prefix="peer65_"))
+
+    # ── 1. Create a 2.5 MiB test file ────────────────────────────────────────
+    tmp_file = Path(tempfile.mktemp(suffix=".bin"))
+    tmp_file.write_bytes(bytes(random.getrandbits(8) for _ in range(int(2.5 * 1024 * 1024))))
+    print(f"\n[6.5] Test file: {tmp_file}  ({tmp_file.stat().st_size:,} bytes)")
+
+    manifest = split_file(tmp_file)
+    print(f"[6.5] file_id  : {manifest.file_id[:16]}…  chunks={manifest.chunk_count}")
+
+    # ── 2. 4 initial peers ────────────────────────────────────────────────────
+    peers_4 = [
+        {"peer_id": i + 1, "addr": "127.0.0.1", "port": 5000 + i + 1}
+        for i in range(4)
+    ]
+    peer_stores: Dict[int, PeerStore] = {}
+    for pd in peers_4:
+        pid = pd["peer_id"]
+        peer_stores[pid] = PeerStore(base_tmp / f"peer_{pid}")
+
+    # Assign replicas and distribute
+    planner = ReplicaPlanner(peers_4)
+    planner.update_manifest(manifest)
+    for chunk_idx, chunk_data in iter_chunks(tmp_file, CHUNK_SIZE):
+        for holder in manifest.replicas[chunk_idx]:
+            pid = holder["peer_id"]
+            peer_stores[pid].store_chunk(
+                manifest.file_id, chunk_idx, chunk_data,
+                manifest.chunk_hashes[chunk_idx],
+            )
+            peer_stores[pid].store_manifest(manifest)
+
+    print(f"[6.5] Initial distribution complete (4 peers).")
+
+    # Verify: no single peer holds ALL chunks
+    for pd in peers_4:
+        pid   = pd["peer_id"]
+        owned = peer_stores[pid].list_chunks(manifest.file_id)
+        assert len(owned) < manifest.chunk_count, \
+            f"Peer {pid} holds ALL chunks – violates §6.4 requirement"
+    print("[6.5] ✓ No single peer holds a complete file")
+
+    # ── 3. NEW PEER JOINS ─────────────────────────────────────────────────────
+    print("\n[6.5] --- NEW PEER JOIN TEST ---")
+    new_peer = {"peer_id": 5, "addr": "127.0.0.1", "port": 5005}
+    peers_5  = peers_4 + [new_peer]
+
+    new_store = PeerStore(base_tmp / "peer_5")
+    peer_stores[5] = new_store
+
+    join_mgr = JoinSyncManager(
+        all_manifests = [manifest],
+        peer_stores   = peer_stores,
+        peers_before  = peers_4,
+        peers_after   = peers_5,
+    )
+    join_result = join_mgr.sync_new_peer(new_peer)
+    join_result.print_summary()
+
+    # Verify new peer has its assigned chunks
+    new_planner   = ReplicaPlanner(peers_5)
+    expected_chunks = set(new_planner.chunks_for_peer(5, manifest.chunk_count))
+    held_by_new   = {idx for _, idx in new_store.list_chunks(manifest.file_id)}
+    assert expected_chunks == held_by_new, (
+        f"New peer missing chunks: {expected_chunks - held_by_new}\n"
+        f"Expected: {expected_chunks}\nHeld: {held_by_new}"
+    )
+    assert join_result.chunks_confirmed == join_result.chunks_sent, \
+        "All sent chunks should be confirmed"
+    assert len(join_result.under_replicated) == 0, \
+        "No chunk should be under-replicated after join"
+    print("[6.5] ✓ New peer received its exact assigned chunks")
+    print("[6.5] ✓ All chunks confirmed (CHUNK_STORED) before any old replica deleted")
+    # Check manifest was pushed
+    m2 = new_store.load_manifest(manifest.file_id)
+    assert m2 is not None and m2.file_id == manifest.file_id, \
+        "Manifest should have been pushed to new peer"
+    print("[6.5] ✓ File manifest pushed to new peer")
+
+    # ── 4. PEER DEPARTURE TEST ────────────────────────────────────────────────
+    print("\n[6.5] --- PEER DEPARTURE TEST ---")
+    # Remove peer 2 from the 5-peer cluster
+    leaving_id = 2
+    peers_after_leave = [p for p in peers_5 if p["peer_id"] != leaving_id]
+
+    dep_mgr = DepartureManager(
+        all_manifests = [manifest],
+        peer_stores   = peer_stores,       # keep leaving peer store for sourcing
+        current_peers = peers_5,
+    )
+    dep_result = dep_mgr.handle_departure(leaving_id)
+    dep_result.print_summary()
+
+    assert len(dep_result.under_replicated) == 0, \
+        "No chunk should be permanently under-replicated with 4 surviving peers"
+    print("[6.5] ✓ No data lost after single-peer departure from 5-peer cluster")
+
+    # Verify replica counts on surviving peers (each chunk has ≥2 holders)
+    surviving_peer_ids = {p["peer_id"] for p in peers_after_leave}
+    for chunk_idx in range(manifest.chunk_count):
+        holders = [
+            pid for pid in surviving_peer_ids
+            if peer_stores[pid].has_chunk(manifest.file_id, chunk_idx)
+        ]
+        assert len(holders) >= REPLICATION_FACTOR, (
+            f"chunk {chunk_idx} only has {len(holders)} replica(s) after departure"
+        )
+    print("[6.5] ✓ Every chunk has ≥2 replicas after departure")
+
+    # ── 5. DEPARTURE BELOW MINIMUM ───────────────────────────────────────────
+    print("\n[6.5] --- BELOW-MINIMUM DEPARTURE TEST ---")
+    # Simulate dropping to 1 surviving peer
+    peers_tiny = [{"peer_id": 1, "addr": "127.0.0.1", "port": 5001}]
+    dep_mgr2   = DepartureManager(
+        all_manifests = [manifest],
+        peer_stores   = peer_stores,
+        current_peers = [
+            {"peer_id": 1, "addr": "127.0.0.1", "port": 5001},
+            {"peer_id": 2, "addr": "127.0.0.1", "port": 5002},
+        ],
+    )
+    dep_result2 = dep_mgr2.handle_departure(leaving_peer_id=2)
+    dep_result2.print_summary()
+
+    assert len(dep_result2.under_replicated) > 0, \
+        "Should report under-replicated chunks when only 1 peer survives"
+    print("[6.5] ✓ Correctly reports under-replication when <2 peers remain")
+    print("[6.5] ✓ Did NOT hang – reported and returned immediately")
+
+    # ── Cleanup ───────────────────────────────────────────────────────────────
+    tmp_file.unlink()
+    shutil.rmtree(base_tmp)
+    print("\n[6.5] All checks passed ✓")
