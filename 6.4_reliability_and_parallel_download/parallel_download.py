@@ -792,7 +792,7 @@ if __name__ == "__main__":
             f"Avg retransmissions: {avg_retransmissions:.2f}"
         )
 
-# Clean up temporary files
-tmp_file.unlink()
-shutil.rmtree(base_tmp)
-print("\n[6.4] All checks passed")
+    # Clean up temporary files
+    tmp_file.unlink()
+    shutil.rmtree(base_tmp)
+    print("\n[6.4] All checks passed")
