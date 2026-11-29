@@ -49,7 +49,8 @@ try:
         print("3. Send group message")
         print("4. Show stored files and chunks")
         print("5. Distribute a file")
-        print("6. Exit")
+        print("6. Download a file")
+        print("7. Exit")
 
         choice = input("Choose an option: ")
 
@@ -123,6 +124,29 @@ try:
                 print("Distribution error:", error)
 
         elif choice == "6":
+            file_ids = file_manager.store.list_files()
+
+            if not file_ids:
+                print("No available files.")
+                continue
+
+            for i, file_id in enumerate(file_ids):
+                manifest = file_manager.store.load_manifest(file_id)
+                print(f"{i + 1}. {manifest.filename} ({file_id})")
+
+            try:
+                selection = int(input("Select file number: ")) - 1
+
+                if selection < 0 or selection >= len(file_ids):
+                    print("Invalid selection.")
+                    continue
+
+                file_manager.download_file(file_ids[selection], peer_sock)
+
+            except (ValueError, RuntimeError, OSError) as error:
+                print("Download error:", error)
+
+        elif choice == "7":
             break
 
         else:

@@ -3,6 +3,9 @@ import json
 import socket
 import threading
 import struct
+import hashlib
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from pathlib import Path
 
@@ -44,7 +47,10 @@ class FileSharingManager:
         self.pending_fragments = {}
         self.pending_transfers = {}
         self.pending_fragment_acks = {}
+        self.pending_downloads = {}
+        self.download_lock = threading.Lock()
         self.transfer_lock = threading.Lock()
+        self.pending_data_acks = {}
 
     def prepare_file(self, file_path, peers):
 
@@ -89,10 +95,10 @@ class FileSharingManager:
                     )
 
         return manifest, stored_count
-    
+
     def show_storage(self):
         self.store.show(verbose=True)
-    
+
     def handle_file_announce(self, payload):
         from chunking_metadata import FileManifest
 
@@ -132,7 +138,10 @@ class FileSharingManager:
         )
 
         with self.transfer_lock:
-            event = self.pending_fragment_acks.get(key)
+            if data.get("transfer") == "download":
+                event = self.pending_data_acks.get(key)
+            else:
+                event = self.pending_fragment_acks.get(key)
 
         if event is not None:
             event.set()
@@ -241,7 +250,7 @@ class FileSharingManager:
             with self.transfer_lock:
                 self.pending_transfers.pop(chunk_key, None)
 
-                
+
     def announce_file(self, manifest, peers, sock):
 
         manifest_data = json.dumps(
@@ -276,7 +285,7 @@ class FileSharingManager:
             data=data,
             expected_hash=expected_hash
         )
-    
+
     def handle_chunk_fragment(self, sender_id, payload, sock, address):
 
         from chunking_metadata import ChunkFragment, reassemble_fragments
@@ -465,7 +474,202 @@ class FileSharingManager:
 
         return manifest
 
-    
+    def handle_chunk_request(self, sender_id, payload, sock, address):
+        threading.Thread(
+            target=self._send_requested_chunk,
+            args=(sender_id, payload, sock, address),
+            daemon=True
+        ).start()
+
+
+    def _send_requested_chunk(self, sender_id, payload, sock, address):
+        try:
+            request = json.loads(payload.decode("utf-8"))
+            file_id = request["file_id"]
+            chunk_index = int(request["chunk_index"])
+
+            if not self.store.has_chunk(file_id, chunk_index):
+                return
+
+            chunk_data = self.store.load_chunk(file_id, chunk_index)
+            fragments = fragment_chunk(chunk_data, file_id, chunk_index, mtu=986)
+
+            for fragment in fragments:
+                key = (file_id, chunk_index, sender_id, fragment.frag_index)
+                event = threading.Event()
+
+                with self.transfer_lock:
+                    self.pending_data_acks[key] = event
+
+                try:
+                    packet = create_packet(
+                        MessageType.CHUNK_DATA, PEER_ID, 0,
+                        fragment.to_bytes()
+                    )
+
+                    for _ in range(5):
+                        sock.sendto(packet, address)
+                        if event.wait(1):
+                            break
+                    else:
+                        print(f"Download fragment {fragment.frag_index} failed")
+                        return
+                finally:
+                    with self.transfer_lock:
+                        self.pending_data_acks.pop(key, None)
+
+        except (ValueError, KeyError, OSError) as error:
+            print(f"Chunk request error: {error}")
+
+    def handle_chunk_data(self, sender_id, payload, sock, address):
+        from chunking_metadata import ChunkFragment
+
+        try:
+            if len(payload) < 16:
+                return
+
+            prefix, chunk_index, frag_index, frag_count = struct.unpack(
+                "!8sIHH", payload[:16]
+            )
+            prefix = prefix.decode("ascii")
+
+            with self.download_lock:
+                matches = [
+                    (key, value)
+                    for key, value in self.pending_downloads.items()
+                    if isinstance(key, tuple)
+                    and key[0].startswith(prefix)
+                    and key[1] == chunk_index
+                ]
+
+                if not matches:
+                    return
+
+                key, pending = matches[0]
+                fragment = ChunkFragment.from_bytes(key[0], payload)
+
+                if fragment.frag_count != frag_count:
+                    return
+
+                pending["fragments"][frag_index] = fragment
+
+                if len(pending["fragments"]) == frag_count:
+                    pending["event"].set()
+
+            ack = json.dumps({
+                "file_id": key[0],
+                "chunk_index": chunk_index,
+                "frag_index": frag_index,
+                "transfer": "download"
+            }).encode("utf-8")
+
+            sock.sendto(
+                create_packet(MessageType.CHUNK_ACK, PEER_ID, 0, ack),
+                address
+            )
+
+        except (ValueError, KeyError, UnicodeDecodeError, OSError):
+            return
+
+    def download_file(self, file_id, sock):
+        from chunking_metadata import reassemble_fragments
+
+        manifest = self.store.load_manifest(file_id)
+
+        if manifest is None:
+            raise ValueError("File manifest not found.")
+
+        def download_chunk(index):
+            if self.store.has_chunk(file_id, index):
+                return index, self.store.load_chunk(file_id, index)
+
+            for holder in manifest.replicas[index]:
+                if holder["peer_id"] == self.peer_id:
+                    continue
+
+                key = (file_id, index)
+                pending = {
+                    "fragments": {},
+                    "event": threading.Event()
+                }
+
+                with self.download_lock:
+                    self.pending_downloads[key] = pending
+
+                try:
+                    request = json.dumps({
+                        "file_id": file_id,
+                        "chunk_index": index
+                    }).encode("utf-8")
+
+                    packet = create_packet(
+                        MessageType.CHUNK_REQUEST, PEER_ID, 0, request
+                    )
+
+                    for _ in range(3):
+                        sock.sendto(
+                            packet,
+                            (holder["addr"], holder["port"])
+                        )
+
+                        if pending["event"].wait(3):
+                            break
+
+                    if not pending["event"].is_set():
+                        continue
+
+                    fragments = pending["fragments"]
+                    count = next(iter(fragments.values())).frag_count
+
+                    if len(fragments) != count:
+                        continue
+
+                    data = reassemble_fragments([
+                        fragments[i] for i in range(count)
+                    ])
+
+                    if self.store.store_chunk(
+                        file_id, index, data, manifest.chunk_hashes[index]
+                    ):
+                        return index, data
+
+                finally:
+                    with self.download_lock:
+                        self.pending_downloads.pop(key, None)
+
+            raise RuntimeError(f"Could not download chunk {index}")
+
+        chunks = {}
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            futures = [
+                executor.submit(download_chunk, i)
+                for i in range(manifest.chunk_count)
+            ]
+
+            for future in futures:
+                index, data = future.result()
+                chunks[index] = data
+
+        output_dir = BASE_DIR / "downloads"
+        output_dir.mkdir(exist_ok=True)
+
+        output_path = output_dir / Path(manifest.filename).name
+
+        with open(output_path, "wb") as output:
+            for index in range(manifest.chunk_count):
+                output.write(chunks[index])
+
+        file_hash = hashlib.sha256(output_path.read_bytes()).hexdigest()
+
+        if file_hash != file_id:
+            output_path.unlink()
+            raise ValueError("Final file integrity verification failed.")
+
+        print(f"Download completed: {output_path}")
+        return output_path
+
+
     def get_chunk(self, file_id, chunk_index):
         return self.store.load_chunk(file_id, chunk_index)
 
@@ -490,4 +694,12 @@ class FileSharingManager:
 
         elif msg_type == MessageType.CHUNK_ACK:
             self.handle_chunk_ack(sender_id, payload)
+
+        elif msg_type == MessageType.CHUNK_REQUEST:
+            self.handle_chunk_request(
+                sender_id, payload, sock, address
+            )
+
+        elif msg_type == MessageType.CHUNK_DATA:
+            self.handle_chunk_data(sender_id, payload, sock, address)
 
