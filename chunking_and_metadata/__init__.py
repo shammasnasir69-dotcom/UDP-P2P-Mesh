@@ -1,4 +1,4 @@
-# 6.1 – Chunking and Metadata package
+# Chunking and Metadata package
 from .chunking_metadata import (
     CHUNK_SIZE,
     DATAGRAM_MTU,

@@ -27,9 +27,19 @@ Design:
   JoinSyncManager   – orchestrates a new peer joining the mesh.
   DepartureManager  – orchestrates the departure of one or more peers.
 
-Both classes operate on in-process PeerStore objects and SimulatedPeer objects
-(from §6.4) so they can be unit-tested without real sockets.  In real
-integration, replace the _transfer_chunk() helper with Shammas's UDP transport.
+JoinSyncManager / DepartureManager operate on in-process PeerStore objects so
+they can be unit-tested without real sockets.
+
+NetworkLifecycleManager is the REAL, socket-based implementation used by
+main.py.  It is driven by discovery.py membership callbacks (new peer /
+LEAVE / heartbeat timeout) and moves chunks with the application's real UDP
+protocol:
+  * manifests  -> FILE_ANNOUNCE
+  * chunks     -> CHUNK_STORE fragments, confirmed by CHUNK_ACK/CHUNK_STORED
+                  (FileSharingManager.send_chunk_to_peer)
+  * placement  -> REPLICA_UPDATE (add/remove a holder of one chunk)
+There is no central coordinator: for every chunk the live holder with the
+lowest peer_id is the one that acts, so exactly one peer performs each copy.
 
 Public API
 ──────────
@@ -58,22 +68,17 @@ import hashlib
 import logging
 import shutil
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import sys
-sys.path.insert(0, str(Path(__file__).parent.parent / "6.1_chunking_and_metadata"))
-sys.path.insert(0, str(Path(__file__).parent.parent / "6.2_storage_on_each_peer"))
-sys.path.insert(0, str(Path(__file__).parent.parent / "6.3_replica_placement"))
-sys.path.insert(0, str(Path(__file__).parent.parent / "6.4_reliability_and_parallel_download"))
-
-from chunking_metadata import FileManifest, iter_chunks, CHUNK_SIZE   # noqa: E402
-from peer_storage import PeerStore                                      # noqa: E402
-from replica_placement import ReplicaPlanner, REPLICATION_FACTOR       # noqa: E402
-from parallel_download import SimulatedPeer, DownloadScheduler         # noqa: E402
+from chunking_and_metadata import FileManifest, iter_chunks, CHUNK_SIZE
+from storage_on_each_peer import PeerStore
+from replica_placement import ReplicaPlanner, REPLICATION_FACTOR
+from reliability_and_parallel_download import SimulatedPeer, DownloadScheduler
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 log = logging.getLogger("6.5.peer_lifecycle")
@@ -564,6 +569,303 @@ class DepartureManager:
         return res
 
 
+# ── NetworkLifecycleManager (real UDP) ───────────────────────────────────────
+class NetworkLifecycleManager:
+    """
+    Socket-based §6.5 join / departure handling for one running peer.
+
+    Parameters
+    ----------
+    file_manager : file_sharing.FileSharingManager (must be bound to the UDP
+                   peer socket via bind_socket()).
+    get_peers    : callable returning discovery.get_peers()-style dict
+                   {peer_id: {"ip": ..., "port": ...}} of LIVE remote peers.
+    local_addr, local_port : this peer's own UDP endpoint.
+    """
+
+    JOIN_SETTLE_S = 2.0   # let the new peer's receiver thread come up
+
+    def __init__(self, file_manager, get_peers, local_addr, local_port) -> None:
+        self._fm         = file_manager
+        self._get_peers  = get_peers
+        self._addr       = local_addr
+        self._port       = local_port
+        self._work_lock  = threading.Lock()    # serialises join/leave work
+        self._prune_lock = threading.Lock()
+        self.pid         = file_manager.peer_id
+        self.deleted_count = 0
+
+    # ── helpers ───────────────────────────────────────────────────────────
+    def _alive(self) -> Dict[int, dict]:
+        return dict(self._get_peers())
+
+    def _peer_list(self, alive: Dict[int, dict]) -> List[dict]:
+        peers = [
+            {"peer_id": pid, "addr": d["ip"], "port": d["port"]}
+            for pid, d in alive.items()
+        ]
+        peers.append(
+            {"peer_id": self.pid, "addr": self._addr, "port": self._port}
+        )
+        return peers
+
+    def _manifests(self) -> List[FileManifest]:
+        out = []
+        for fid in self._fm.store.list_files():
+            m = self._fm.store.load_manifest(fid)
+            if m is not None:
+                out.append(m)
+        return out
+
+    def _holder_ids(self, file_id: str, chunk_idx: int) -> set:
+        m = self._fm.store.load_manifest(file_id)
+        if m is None or chunk_idx >= len(m.replicas):
+            return set()
+        return {h["peer_id"] for h in m.replicas[chunk_idx]}
+
+    def _send_chunk(self, manifest, chunk_idx, data, dest_pid, alive) -> bool:
+        details = alive.get(dest_pid)
+        if details is None:
+            return False
+        dest = {"peer_id": dest_pid, "ip": details["ip"], "port": details["port"]}
+        return self._fm.send_chunk_to_peer(
+            manifest.file_id, chunk_idx, data, dest, self._fm.sock
+        )
+
+    # ── JOIN ──────────────────────────────────────────────────────────────
+    def on_peer_joined(self, peer_id: int, details: dict) -> None:
+        """discovery callback: a new peer appeared."""
+        time.sleep(self.JOIN_SETTLE_S)
+        with self._work_lock:
+            try:
+                result = self.sync_after_join(peer_id)
+            except Exception as exc:                      # never kill thread silently
+                log.error("[NetJoin] sync for peer %s failed: %s", peer_id, exc)
+                return
+        if result.chunks_sent or result.under_replicated:
+            result.print_summary()
+
+    def sync_after_join(self, new_pid: int) -> JoinSyncResult:
+        t0     = time.monotonic()
+        result = JoinSyncResult()
+        alive  = self._alive()
+
+        if new_pid not in alive:
+            return result
+
+        manifests = self._manifests()
+        if not manifests:
+            return result
+
+        peers_after = self._peer_list(alive)
+        try:
+            planner = ReplicaPlanner(peers_after)
+        except ValueError:
+            log.warning("[NetJoin] fewer than %d peers - nothing to rebalance",
+                        REPLICATION_FACTOR)
+            return result
+
+        live_ids = set(alive) | {self.pid}
+
+        # 1. metadata: lowest live peer (other than the newcomer) pushes manifests
+        senders = sorted(live_ids - {new_pid})
+        if senders and senders[0] == self.pid:
+            for m in manifests:
+                self._fm.announce_file(m, {new_pid: alive[new_pid]}, self._fm.sock)
+            time.sleep(1.0)   # manifests must exist before CHUNK_STORE arrives
+
+        # 2. chunks: bring every chunk onto its holders under the NEW placement
+        deleted_before = self.deleted_count
+        for m in manifests:
+            for idx in range(m.chunk_count):
+                holder_ids = self._holder_ids(m.file_id, idx)
+                missing = [
+                    h for h in planner.assign(idx)
+                    if h["peer_id"] not in holder_ids
+                ]
+                if not missing:
+                    continue
+
+                usable = sorted(p for p in holder_ids if p in live_ids)
+                if not usable:
+                    result.under_replicated.append((m.file_id, idx))
+                    continue
+                if usable[0] != self.pid:
+                    continue          # another holder is responsible
+                if not self._fm.store.has_chunk(m.file_id, idx):
+                    continue
+
+                data = self._fm.store.load_chunk(m.file_id, idx)
+                for h in missing:
+                    dest_pid = h["peer_id"]
+                    if dest_pid == self.pid or dest_pid not in alive:
+                        continue
+                    result.chunks_sent += 1
+                    ok = self._send_chunk(m, idx, data, dest_pid, alive)
+                    if ok:
+                        # CHUNK_STORED received -> durable at the new holder
+                        result.chunks_confirmed += 1
+                        self._fm.broadcast_replica_update(
+                            m.file_id, idx, alive,
+                            add=[{"peer_id": dest_pid,
+                                  "addr": alive[dest_pid]["ip"],
+                                  "port": alive[dest_pid]["port"]}],
+                        )
+                    else:
+                        result.under_replicated.append((m.file_id, idx))
+
+                # confirm-before-delete: only after new holders are recorded
+                self.on_replica_changed(m.file_id, idx)
+
+        result.chunks_deleted = self.deleted_count - deleted_before
+        result.elapsed_s = time.monotonic() - t0
+        return result
+
+    # ── surplus pruning (confirm-before-delete) ───────────────────────────
+    def on_replica_changed(self, file_id: str, chunk_idx: int) -> None:
+        """
+        Called after a REPLICA_UPDATE.  If this peer holds a replica it is no
+        longer assigned, and EVERY newly assigned holder is live and already
+        confirmed in the manifest, the surplus local copy is deleted.
+        """
+        with self._prune_lock:
+            alive = self._alive()
+            try:
+                planner = ReplicaPlanner(self._peer_list(alive))
+            except ValueError:
+                return
+
+            if not self._fm.store.has_chunk(file_id, chunk_idx):
+                return
+
+            holder_ids = self._holder_ids(file_id, chunk_idx)
+            if self.pid not in holder_ids:
+                return                      # downloaded copy, not a replica role
+
+            assigned = {h["peer_id"] for h in planner.assign(chunk_idx)}
+            live_ids = set(alive) | {self.pid}
+
+            if self.pid in assigned:
+                return
+            if not (assigned <= holder_ids and assigned <= live_ids):
+                return                      # new holders not confirmed yet
+            if len(assigned) < REPLICATION_FACTOR:
+                return
+
+            if self._fm.store.delete_chunk(file_id, chunk_idx):
+                self.deleted_count += 1
+                log.info("[NetJoin] surplus replica of chunk %d (%s) deleted ✓",
+                         chunk_idx, file_id[:12])
+                self._fm.broadcast_replica_update(
+                    file_id, chunk_idx, alive, remove=[self.pid]
+                )
+
+    # ── LEAVE / crash ─────────────────────────────────────────────────────
+    def on_peer_left(self, peer_id: int, details: dict, reason: str = "leave") -> None:
+        """discovery callback: peer sent LEAVE or its heartbeat timed out."""
+        with self._work_lock:
+            try:
+                result = self.handle_departure(peer_id)
+            except Exception as exc:
+                log.error("[NetLeave] handling peer %s failed: %s", peer_id, exc)
+                return
+        print(f"\nPeer {peer_id} departed ({reason}).")
+        if result.chunks_recovered or result.under_replicated:
+            result.print_summary()
+
+    def handle_departure(self, leaving_pid: int) -> DepartureResult:
+        t0    = time.monotonic()
+        res   = DepartureResult()
+        alive = self._alive()
+        alive.pop(leaving_pid, None)
+
+        live_ids = set(alive) | {self.pid}
+        try:
+            planner = ReplicaPlanner(self._peer_list(alive))
+        except ValueError:
+            planner = None
+
+        for m in self._manifests():
+            for idx in range(m.chunk_count):
+                holder_ids = self._holder_ids(m.file_id, idx)
+                if leaving_pid not in holder_ids:
+                    continue
+
+                # every peer forgets the departed holder in its own manifest
+                self._fm.update_manifest_replicas(
+                    m.file_id, idx, remove=[leaving_pid]
+                )
+                holder_ids.discard(leaving_pid)
+
+                survivors = sorted(holder_ids & live_ids)
+                if len(survivors) >= REPLICATION_FACTOR:
+                    continue
+                if not survivors:
+                    log.error("[NetLeave] chunk %d of %s UNAVAILABLE",
+                              idx, m.file_id[:12])
+                    res.under_replicated.append((m.file_id, idx))
+                    continue
+                if survivors[0] != self.pid:
+                    continue              # another survivor re-replicates it
+                if not self._fm.store.has_chunk(m.file_id, idx):
+                    continue
+
+                # choose a live non-holder: planner's pick first, else lowest id
+                candidates: List[int] = []
+                if planner is not None:
+                    candidates += [
+                        h["peer_id"] for h in planner.assign(idx)
+                        if h["peer_id"] in alive and h["peer_id"] not in holder_ids
+                    ]
+                candidates += sorted(
+                    p for p in alive
+                    if p not in holder_ids and p not in candidates
+                )
+                if not candidates:
+                    log.warning("[NetLeave] no eligible peer for chunk %d "
+                                "- under-replicated", idx)
+                    res.under_replicated.append((m.file_id, idx))
+                    continue
+
+                target = candidates[0]
+                data   = self._fm.store.load_chunk(m.file_id, idx)
+                if self._send_chunk(m, idx, data, target, alive):
+                    res.chunks_recovered += 1
+                    self._fm.broadcast_replica_update(
+                        m.file_id, idx, alive,
+                        add=[{"peer_id": target,
+                              "addr": alive[target]["ip"],
+                              "port": alive[target]["port"]}],
+                        remove=[leaving_pid],
+                    )
+                else:
+                    res.under_replicated.append((m.file_id, idx))
+
+        res.elapsed_s = time.monotonic() - t0
+        return res
+
+    # ── status ────────────────────────────────────────────────────────────
+    def replica_report(self) -> None:
+        """Print live replica counts for every known file."""
+        alive    = self._alive()
+        live_ids = set(alive) | {self.pid}
+        manifests = self._manifests()
+        if not manifests:
+            print("No known files.")
+            return
+        for m in manifests:
+            weak = []
+            for idx in range(m.chunk_count):
+                n = len(self._holder_ids(m.file_id, idx) & live_ids)
+                if n < REPLICATION_FACTOR:
+                    weak.append((idx, n))
+            status = "OK" if not weak else f"{len(weak)} under-replicated"
+            print(f"{m.filename} ({m.file_id[:12]}…): "
+                  f"{m.chunk_count} chunks - {status}")
+            for idx, n in weak:
+                print(f"    chunk {idx}: {n} live replica(s)")
+
+
 # ── CLI smoke-test ────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     import random
@@ -572,12 +874,9 @@ if __name__ == "__main__":
     print("  §6.5 New Peers and Departures – smoke test")
     print("=" * 60)
 
-    sys.path.insert(0, str(Path(__file__).parent.parent / "6.1_chunking_and_metadata"))
-    sys.path.insert(0, str(Path(__file__).parent.parent / "6.2_storage_on_each_peer"))
-    sys.path.insert(0, str(Path(__file__).parent.parent / "6.3_replica_placement"))
 
-    from chunking_metadata import split_file, CHUNK_SIZE, iter_chunks
-    from peer_storage import PeerStore
+    from chunking_and_metadata import split_file, CHUNK_SIZE, iter_chunks
+    from storage_on_each_peer import PeerStore
     from replica_placement import ReplicaPlanner
 
     base_tmp = Path(tempfile.mkdtemp(prefix="peer65_"))

@@ -1,7 +1,4 @@
 {
   "pythonVersion": "3.10",
-  "typeCheckingMode": "basic",
-  "extraPaths": [
-    "6.1_chunking_and_metadata"
-  ]
+  "typeCheckingMode": "basic"
 }

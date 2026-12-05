@@ -32,14 +32,12 @@ Public API
 
 from __future__ import annotations
 
-import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
 
 # ── Import sibling modules ────────────────────────────────────────────────────
-sys.path.insert(0, str(Path(__file__).parent.parent / "6.1_chunking_and_metadata"))
-from chunking_metadata import FileManifest  # noqa: E402
+from chunking_and_metadata import FileManifest
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 REPLICATION_FACTOR = 2   # number of distinct replica holders per chunk
@@ -390,10 +388,7 @@ class ReplicaPlanner:
 if __name__ == "__main__":
     import tempfile, random, math, hashlib, shutil
 
-    sys.path.insert(
-        0, str(Path(__file__).parent.parent / "6.1_chunking_and_metadata")
-    )
-    from chunking_metadata import split_file, save_manifest, CHUNK_SIZE
+    from chunking_and_metadata import split_file, save_manifest, CHUNK_SIZE
 
     # ── 1. Build a small test file and manifest ────────────────────────────────
     tmp = Path(tempfile.mktemp(suffix=".bin"))

@@ -1,28 +1,29 @@
-import sys
 import json
 import socket
 import threading
 import struct
 import hashlib
+import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 
 from pathlib import Path
 
-# Add existing project modules to Python's search path
 BASE_DIR = Path(__file__).parent
 
-sys.path.insert(0, str(BASE_DIR / "6.1_chunking_and_metadata"))
-sys.path.insert(0, str(BASE_DIR / "6.2_storage_on_each_peer"))
-sys.path.insert(0, str(BASE_DIR / "6.3_replica_placement"))
-
-# Import project modules AFTER setting the paths
-from chunking_metadata import split_file, iter_chunks, fragment_chunk
-from peer_storage import PeerStore
+from chunking_and_metadata import split_file, iter_chunks, fragment_chunk
+from storage_on_each_peer import PeerStore
 from replica_placement import ReplicaPlanner
 
 from protocol import MessageType, create_packet
 from discovery import PEER_ID
+
+# 6.4 – reliable multi-source parallel download over real UDP
+from reliability_and_parallel_download import UdpPeer, DownloadScheduler
+from reliability_and_parallel_download.parallel_download import (
+    FRAG_TIMEOUT,
+    MAX_RETRIES as DOWNLOAD_MAX_RETRIES,
+    CHUNK_TIMEOUT,
+)
 
 def send_file_packet(sock, peer, msg_type, payload=b""):
 
@@ -51,6 +52,19 @@ class FileSharingManager:
         self.download_lock = threading.Lock()
         self.transfer_lock = threading.Lock()
         self.pending_data_acks = {}
+        self.active_serves = set()
+        self.manifest_lock = threading.RLock()
+        self.sock = None          # peer UDP socket (set by bind_socket)
+        self.lifecycle = None     # 6.5 NetworkLifecycleManager (optional)
+
+    def bind_socket(self, sock):
+        """Register the application's UDP peer socket for outgoing traffic
+        used by the download scheduler and the join/departure logic."""
+        self.sock = sock
+
+    def attach_lifecycle(self, lifecycle):
+        """Attach the 6.5 join/departure manager."""
+        self.lifecycle = lifecycle
 
     def prepare_file(self, file_path, peers):
 
@@ -100,7 +114,7 @@ class FileSharingManager:
         self.store.show(verbose=True)
 
     def handle_file_announce(self, payload):
-        from chunking_metadata import FileManifest
+        from chunking_and_metadata import FileManifest
 
         data = json.loads(payload.decode("utf-8"))
 
@@ -129,6 +143,19 @@ class FileSharingManager:
     def handle_chunk_ack(self, sender_id, payload):
 
         data = json.loads(payload.decode("utf-8"))
+
+        # A holder that does not have the requested chunk answers with an
+        # explicit "not_found" so the downloader can fail over immediately
+        # instead of waiting for a timeout.
+        if data.get("error") == "not_found":
+            with self.download_lock:
+                pending = self.pending_downloads.get(
+                    (data["file_id"], data["chunk_index"], sender_id)
+                )
+                if pending is not None:
+                    pending["failed"] = True
+                    pending["done"].set()
+            return
 
         key = (
             data["file_id"],
@@ -288,7 +315,7 @@ class FileSharingManager:
 
     def handle_chunk_fragment(self, sender_id, payload, sock, address):
 
-        from chunking_metadata import ChunkFragment, reassemble_fragments
+        from chunking_and_metadata import ChunkFragment, reassemble_fragments
 
         if len(payload) < 16:
             return
@@ -429,7 +456,6 @@ class FileSharingManager:
         # Announce the manifest to discovered peers
         self.announce_file(manifest, peers, sock)
 
-        import time
         time.sleep(1)
 
         success_count = 0
@@ -474,21 +500,50 @@ class FileSharingManager:
 
         return manifest
 
+    # ------------------------------------------------------------------
+    # 6.4 – serving chunks to downloaders (holder side)
+    # ------------------------------------------------------------------
     def handle_chunk_request(self, sender_id, payload, sock, address):
+        try:
+            request = json.loads(payload.decode("utf-8"))
+            serve_key = (
+                sender_id, request["file_id"], int(request["chunk_index"])
+            )
+        except (ValueError, KeyError, UnicodeDecodeError):
+            return
+
+        # Ignore duplicate requests while the same chunk is already being
+        # streamed to the same requester (retransmitted CHUNK_REQUEST).
+        with self.transfer_lock:
+            if serve_key in self.active_serves:
+                return
+            self.active_serves.add(serve_key)
+
         threading.Thread(
             target=self._send_requested_chunk,
-            args=(sender_id, payload, sock, address),
+            args=(sender_id, payload, sock, address, serve_key),
             daemon=True
         ).start()
 
-
-    def _send_requested_chunk(self, sender_id, payload, sock, address):
+    def _send_requested_chunk(self, sender_id, payload, sock, address,
+                              serve_key=None):
         try:
             request = json.loads(payload.decode("utf-8"))
             file_id = request["file_id"]
             chunk_index = int(request["chunk_index"])
 
             if not self.store.has_chunk(file_id, chunk_index):
+                # Tell the requester immediately so it can try another replica.
+                nack = json.dumps({
+                    "file_id": file_id,
+                    "chunk_index": chunk_index,
+                    "error": "not_found"
+                }).encode("utf-8")
+
+                sock.sendto(
+                    create_packet(MessageType.CHUNK_ACK, PEER_ID, 0, nack),
+                    address
+                )
                 return
 
             chunk_data = self.store.load_chunk(file_id, chunk_index)
@@ -521,8 +576,16 @@ class FileSharingManager:
         except (ValueError, KeyError, OSError) as error:
             print(f"Chunk request error: {error}")
 
+        finally:
+            if serve_key is not None:
+                with self.transfer_lock:
+                    self.active_serves.discard(serve_key)
+
+    # ------------------------------------------------------------------
+    # 6.4 – requesting chunks from a remote peer (downloader side)
+    # ------------------------------------------------------------------
     def handle_chunk_data(self, sender_id, payload, sock, address):
-        from chunking_metadata import ChunkFragment
+        from chunking_and_metadata import ChunkFragment
 
         try:
             if len(payload) < 16:
@@ -534,27 +597,32 @@ class FileSharingManager:
             prefix = prefix.decode("ascii")
 
             with self.download_lock:
-                matches = [
-                    (key, value)
-                    for key, value in self.pending_downloads.items()
-                    if isinstance(key, tuple)
-                    and key[0].startswith(prefix)
-                    and key[1] == chunk_index
-                ]
+                match = None
 
-                if not matches:
+                for key, value in self.pending_downloads.items():
+                    # key = (file_id, chunk_index, source_peer_id)
+                    if (
+                        key[2] == sender_id
+                        and key[1] == chunk_index
+                        and key[0].startswith(prefix)
+                    ):
+                        match = (key, value)
+                        break
+
+                if match is None:
                     return
 
-                key, pending = matches[0]
+                key, pending = match
                 fragment = ChunkFragment.from_bytes(key[0], payload)
 
                 if fragment.frag_count != frag_count:
                     return
 
                 pending["fragments"][frag_index] = fragment
+                pending["progress"].set()
 
                 if len(pending["fragments"]) == frag_count:
-                    pending["event"].set()
+                    pending["done"].set()
 
             ack = json.dumps({
                 "file_id": key[0],
@@ -571,104 +639,246 @@ class FileSharingManager:
         except (ValueError, KeyError, UnicodeDecodeError, OSError):
             return
 
-    def download_file(self, file_id, sock):
-        from chunking_metadata import reassemble_fragments
+    def request_chunk_from_peer(
+        self, peer_id, ip, port, file_id, chunk_index, expected_hash,
+        retry_counter=None
+    ):
+        """
+        Fetch one chunk from ONE remote peer over UDP (CHUNK_REQUEST ->
+        CHUNK_DATA fragments, each fragment ACKed).
+
+        Retransmits the request when no fragment arrives for FRAG_TIMEOUT
+        seconds; gives up after DOWNLOAD_MAX_RETRIES silent timeouts, after
+        CHUNK_TIMEOUT seconds in total, or immediately if the peer reports
+        that it does not hold the chunk. Returns verified bytes or None so
+        the DownloadScheduler can fail over to the other replica.
+        """
+        from chunking_and_metadata import reassemble_fragments
+
+        if self.sock is None:
+            raise RuntimeError("UDP socket not bound (call bind_socket)")
+
+        key = (file_id, chunk_index, peer_id)
+        pending = {
+            "fragments": {},
+            "progress": threading.Event(),
+            "done": threading.Event(),
+            "failed": False,
+        }
+
+        with self.download_lock:
+            self.pending_downloads[key] = pending
+
+        try:
+            request = json.dumps({
+                "file_id": file_id,
+                "chunk_index": chunk_index
+            }).encode("utf-8")
+
+            packet = create_packet(
+                MessageType.CHUNK_REQUEST, PEER_ID, 0, request
+            )
+
+            address = (ip, port)
+            deadline = time.monotonic() + CHUNK_TIMEOUT
+            misses = 0
+
+            self.sock.sendto(packet, address)
+
+            while (
+                time.monotonic() < deadline
+                and misses < DOWNLOAD_MAX_RETRIES
+            ):
+                if pending["done"].wait(FRAG_TIMEOUT):
+                    break
+
+                if pending["progress"].is_set():
+                    # Fragments are still flowing - keep waiting.
+                    pending["progress"].clear()
+                    misses = 0
+                    continue
+
+                misses += 1
+
+                if retry_counter is not None:
+                    retry_counter[0] += 1
+
+                self.sock.sendto(packet, address)
+
+            if pending["failed"] or not pending["done"].is_set():
+                print(
+                    f"Peer {peer_id} could not supply chunk {chunk_index}"
+                )
+                return None
+
+            fragments = pending["fragments"]
+            count = next(iter(fragments.values())).frag_count
+
+            if len(fragments) != count:
+                return None
+
+            data = reassemble_fragments([fragments[i] for i in range(count)])
+
+            if hashlib.sha256(data).hexdigest() != expected_hash:
+                print(f"Chunk {chunk_index} from peer {peer_id}: bad hash")
+                return None
+
+            return data
+
+        except (ValueError, OSError) as error:
+            print(f"Chunk request to peer {peer_id} failed: {error}")
+            return None
+
+        finally:
+            with self.download_lock:
+                self.pending_downloads.pop(key, None)
+
+    def download_file(self, file_id, sock=None, peers=None):
+        """
+        Download a file with the 6.4 DownloadScheduler running on real UDP.
+
+        * Chunks are fetched in parallel (thread pool) from different
+          replica holders.
+        * If a holder is unreachable / silent / corrupt, only the affected
+          chunk fails over to the other replica.
+        * Chunks that are unavailable on every replica are reported.
+
+        peers: dict returned by discovery.get_peers(); holders that are not
+               in it are considered offline and skipped. Discovered
+               addresses take precedence over the addresses in the manifest.
+        """
+        if sock is not None:
+            self.sock = sock
+
+        if self.sock is None:
+            raise RuntimeError("UDP socket not bound.")
 
         manifest = self.store.load_manifest(file_id)
 
         if manifest is None:
             raise ValueError("File manifest not found.")
 
-        def download_chunk(index):
-            if self.store.has_chunk(file_id, index):
-                return index, self.store.load_chunk(file_id, index)
+        sources = {}
 
-            for holder in manifest.replicas[index]:
-                if holder["peer_id"] == self.peer_id:
+        for holders in manifest.replicas:
+            for holder in holders:
+                pid = holder["peer_id"]
+
+                if pid == self.peer_id or pid in sources:
                     continue
 
-                key = (file_id, index)
-                pending = {
-                    "fragments": {},
-                    "event": threading.Event()
-                }
+                if peers is not None:
+                    details = peers.get(pid)
 
-                with self.download_lock:
-                    self.pending_downloads[key] = pending
+                    if details is None:
+                        continue   # holder is offline
 
-                try:
-                    request = json.dumps({
-                        "file_id": file_id,
-                        "chunk_index": index
-                    }).encode("utf-8")
+                    ip, port = details["ip"], details["port"]
+                else:
+                    ip, port = holder["addr"], holder["port"]
 
-                    packet = create_packet(
-                        MessageType.CHUNK_REQUEST, PEER_ID, 0, request
-                    )
+                sources[pid] = UdpPeer(pid, ip, port, self)
 
-                    for _ in range(3):
-                        sock.sendto(
-                            packet,
-                            (holder["addr"], holder["port"])
-                        )
+        scheduler = DownloadScheduler(
+            manifest=manifest,
+            sim_peers=sources,
+            local_store=self.store,
+            output_dir=BASE_DIR / "downloads"
+        )
 
-                        if pending["event"].wait(3):
-                            break
+        result = scheduler.download()
+        result.print_summary()
 
-                    if not pending["event"].is_set():
-                        continue
+        if not result.success:
+            if result.unavailable:
+                raise RuntimeError(
+                    f"Chunks unavailable on all replicas: {result.unavailable}"
+                )
 
-                    fragments = pending["fragments"]
-                    count = next(iter(fragments.values())).frag_count
-
-                    if len(fragments) != count:
-                        continue
-
-                    data = reassemble_fragments([
-                        fragments[i] for i in range(count)
-                    ])
-
-                    if self.store.store_chunk(
-                        file_id, index, data, manifest.chunk_hashes[index]
-                    ):
-                        return index, data
-
-                finally:
-                    with self.download_lock:
-                        self.pending_downloads.pop(key, None)
-
-            raise RuntimeError(f"Could not download chunk {index}")
-
-        chunks = {}
-
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            futures = [
-                executor.submit(download_chunk, i)
-                for i in range(manifest.chunk_count)
-            ]
-
-            for future in futures:
-                index, data = future.result()
-                chunks[index] = data
-
-        output_dir = BASE_DIR / "downloads"
-        output_dir.mkdir(exist_ok=True)
-
-        output_path = output_dir / Path(manifest.filename).name
-
-        with open(output_path, "wb") as output:
-            for index in range(manifest.chunk_count):
-                output.write(chunks[index])
-
-        file_hash = hashlib.sha256(output_path.read_bytes()).hexdigest()
-
-        if file_hash != file_id:
-            output_path.unlink()
             raise ValueError("Final file integrity verification failed.")
 
-        print(f"Download completed: {output_path}")
-        return output_path
+        return result.output_path
 
+    # ------------------------------------------------------------------
+    # 6.5 – replica bookkeeping shared by join / departure handling
+    # ------------------------------------------------------------------
+    def update_manifest_replicas(self, file_id, chunk_index,
+                                 add=None, remove=None):
+        """Idempotently add/remove holders of one chunk in the stored
+        manifest. add = [{"peer_id","addr","port"}], remove = [peer_id]."""
+        with self.manifest_lock:
+            manifest = self.store.load_manifest(file_id)
+
+            if manifest is None or not (
+                0 <= chunk_index < len(manifest.replicas)
+            ):
+                return False
+
+            removed = set(remove or [])
+            holders = [
+                h for h in manifest.replicas[chunk_index]
+                if h["peer_id"] not in removed
+            ]
+            known = {h["peer_id"] for h in holders}
+
+            for holder in add or []:
+                if holder["peer_id"] not in known:
+                    holders.append({
+                        "peer_id": holder["peer_id"],
+                        "addr": holder["addr"],
+                        "port": holder["port"]
+                    })
+                    known.add(holder["peer_id"])
+
+            manifest.replicas[chunk_index] = holders
+            self.store.store_manifest(manifest)
+
+        return True
+
+    def broadcast_replica_update(self, file_id, chunk_index, peers,
+                                 add=None, remove=None):
+        """Apply a replica change locally and tell every live peer."""
+        self.update_manifest_replicas(file_id, chunk_index, add, remove)
+
+        if self.sock is None:
+            return
+
+        payload = json.dumps({
+            "file_id": file_id,
+            "chunk_index": chunk_index,
+            "add": add or [],
+            "remove": remove or []
+        }).encode("utf-8")
+
+        for peer_id, details in peers.items():
+            if peer_id == self.peer_id:
+                continue
+
+            send_file_packet(
+                self.sock,
+                {"ip": details["ip"], "port": details["port"]},
+                MessageType.REPLICA_UPDATE,
+                payload
+            )
+
+    def handle_replica_update(self, sender_id, payload):
+        try:
+            data = json.loads(payload.decode("utf-8"))
+            file_id = data["file_id"]
+            chunk_index = int(data["chunk_index"])
+
+            self.update_manifest_replicas(
+                file_id, chunk_index, data.get("add"), data.get("remove")
+            )
+        except (ValueError, KeyError, UnicodeDecodeError):
+            return
+
+        if self.lifecycle is not None:
+            threading.Thread(
+                target=self.lifecycle.on_replica_changed,
+                args=(file_id, chunk_index),
+                daemon=True
+            ).start()
 
     def get_chunk(self, file_id, chunk_index):
         return self.store.load_chunk(file_id, chunk_index)
@@ -702,4 +912,7 @@ class FileSharingManager:
 
         elif msg_type == MessageType.CHUNK_DATA:
             self.handle_chunk_data(sender_id, payload, sock, address)
+
+        elif msg_type == MessageType.REPLICA_UPDATE:
+            self.handle_replica_update(sender_id, payload)
 

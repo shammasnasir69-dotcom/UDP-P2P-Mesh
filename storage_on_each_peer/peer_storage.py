@@ -39,10 +39,7 @@ import threading
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-# Import from sibling module (adjust the import path as needed once integrated)
-import sys
-sys.path.insert(0, str(Path(__file__).parent.parent / "6.1_chunking_and_metadata"))
-from chunking_metadata import FileManifest  # noqa: E402
+from chunking_and_metadata import FileManifest
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -327,8 +324,7 @@ class PeerStore:
 # ── CLI smoke-test ────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     import tempfile, random
-    sys.path.insert(0, str(Path(__file__).parent.parent / "6.1_chunking_and_metadata"))
-    from chunking_metadata import split_file, CHUNK_SIZE, iter_chunks
+    from chunking_and_metadata import split_file, CHUNK_SIZE, iter_chunks
 
     # 1. Create a 2.5 MiB random test file
     tmp_file = Path(tempfile.mktemp(suffix=".bin"))

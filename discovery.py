@@ -29,6 +29,28 @@ ACK_TIMEOUT = 1
 MAX_RETRIES = 3
 stop_event = threading.Event()
 
+# --- Peer membership callbacks (used by 6.5 join/departure handling) --------
+# on_join(peer_id, details)            details = {"ip": ..., "port": ...}
+# on_leave(peer_id, details, reason)   reason = "leave" | "timeout"
+_join_callbacks = []
+_leave_callbacks = []
+
+
+def register_peer_callbacks(on_join=None, on_leave=None):
+    """Register membership callbacks. Each runs in its own thread so the
+    discovery receive/monitor loops are never blocked by file transfers."""
+    if on_join is not None:
+        _join_callbacks.append(on_join)
+    if on_leave is not None:
+        _leave_callbacks.append(on_leave)
+
+
+def _fire(callbacks, *args):
+    for callback in list(callbacks):
+        threading.Thread(
+            target=callback, args=args, daemon=True
+        ).start()
+
 
 def create_socket(port):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -77,10 +99,19 @@ def receive_peers(sock):
                 continue
 
             if msg_type == MessageType.LEAVE:
+                left_details = None
+
                 with peers_lock:
                     if sender_id in peers:
+                        left_details = {
+                            "ip": peers[sender_id]["ip"],
+                            "port": peers[sender_id]["port"]
+                        }
                         del peers[sender_id]
                         print(f"\nPeer left the network: {sender_id}")
+
+                if left_details is not None:
+                    _fire(_leave_callbacks, sender_id, left_details, "leave")
 
             elif msg_type in (
                 MessageType.DISCOVER,
@@ -102,6 +133,11 @@ def receive_peers(sock):
                         f"\nNew peer discovered: "
                         f"{sender_id} at {address[0]}:{peer_port}"
                     )
+                    _fire(
+                        _join_callbacks,
+                        sender_id,
+                        {"ip": address[0], "port": peer_port}
+                    )
 
         except (ValueError, UnicodeDecodeError):
             continue
@@ -122,9 +158,18 @@ def monitor_peers():
                 if current_time - details["last_seen"] > PEER_TIMEOUT:
                     inactive_peers.append(peer_id)
 
+            timed_out = []
+
             for peer_id in inactive_peers:
+                timed_out.append((peer_id, {
+                    "ip": peers[peer_id]["ip"],
+                    "port": peers[peer_id]["port"]
+                }))
                 del peers[peer_id]
                 print(f"\nPeer disconnected or crashed: {peer_id}")
+
+        for peer_id, details in timed_out:
+            _fire(_leave_callbacks, peer_id, details, "timeout")
 
         stop_event.wait(2)
 
@@ -359,4 +404,4 @@ def send_group_message(sock, message):
     print(
         f"Group message delivered to "
         f"{successful}/{len(active_peers)} peers."
-    )
+    )

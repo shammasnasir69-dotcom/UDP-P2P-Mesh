@@ -22,24 +22,15 @@ Coverage:
 import hashlib
 import random
 import shutil
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Dict
 
-# ── Path setup ────────────────────────────────────────────────────────────────
-ROOT = Path(__file__).parent.parent
-sys.path.insert(0, str(ROOT / "6.1_chunking_and_metadata"))
-sys.path.insert(0, str(ROOT / "6.2_storage_on_each_peer"))
-sys.path.insert(0, str(ROOT / "6.3_replica_placement"))
-sys.path.insert(0, str(ROOT / "6.4_reliability_and_parallel_download"))
-sys.path.insert(0, str(ROOT / "6.5_new_peers_and_departures"))
-
-from chunking_metadata import split_file, iter_chunks, CHUNK_SIZE
-from peer_storage import PeerStore
+from chunking_and_metadata import split_file, iter_chunks, CHUNK_SIZE
+from storage_on_each_peer import PeerStore
 from replica_placement import ReplicaPlanner, REPLICATION_FACTOR
-from peer_lifecycle import JoinSyncManager, DepartureManager
+from new_peers_and_departures import JoinSyncManager, DepartureManager
 
 
 # ── Fixture helper ────────────────────────────────────────────────────────────

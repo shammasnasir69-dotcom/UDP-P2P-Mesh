@@ -3,6 +3,9 @@ import sys
 import threading
 import socket
 import os
+import getpass
+
+import encryption
 
 from discovery import (
     start_discovery,
@@ -12,10 +15,12 @@ from discovery import (
     receive_messages,
     send_message,
     send_group_message,
+    register_peer_callbacks,
     PEER_ID
 )
 
 from file_sharing import FileSharingManager
+from new_peers_and_departures import NetworkLifecycleManager
 
 if len(sys.argv) != 2:
     print("Usage: python main.py <peer_port>")
@@ -23,9 +28,23 @@ if len(sys.argv) != 2:
 
 peer_port = int(sys.argv[1])
 
+# All traffic (chat, manifests, chunks, discovery) is encrypted with
+# AES-256-GCM. Every peer in the mesh must use the same secret.
+secret = os.environ.get("P2P_SECRET") or getpass.getpass(
+    "Mesh encryption secret (same on all peers): "
+)
+
+if not secret:
+    print("An encryption secret is required.")
+    exit()
+
+encryption.configure(secret)
+print("Encryption: AES-256-GCM enabled")
+
 # Start peer discovery and networking
-discovery_sock = start_discovery(peer_port)
 peer_sock = create_peer_socket(peer_port)
+
+local_ip = socket.gethostbyname(socket.gethostname())
 
 # Create file-sharing manager
 storage_dir = f"peer_storage_{peer_port}"
@@ -34,6 +53,27 @@ file_manager = FileSharingManager(
     PEER_ID,
     storage_dir
 )
+
+# 6.4 / 6.5: give the manager the real UDP socket and attach the
+# join / departure (re-replication) logic.
+file_manager.bind_socket(peer_sock)
+
+lifecycle = NetworkLifecycleManager(
+    file_manager,
+    get_peers,
+    local_ip,
+    peer_port
+)
+file_manager.attach_lifecycle(lifecycle)
+
+# Register membership callbacks BEFORE discovery starts so that no
+# join / leave / timeout event is missed.
+register_peer_callbacks(
+    on_join=lifecycle.on_peer_joined,
+    on_leave=lifecycle.on_peer_left
+)
+
+discovery_sock = start_discovery(peer_port)
 
 # Start receiver with file-sharing handler
 threading.Thread(
@@ -50,7 +90,8 @@ try:
         print("4. Show stored files and chunks")
         print("5. Distribute a file")
         print("6. Download a file")
-        print("7. Exit")
+        print("7. Show replica health")
+        print("8. Exit")
 
         choice = input("Choose an option: ")
 
@@ -105,10 +146,6 @@ try:
 
             active_peers = get_peers()
 
-            local_ip = socket.gethostbyname(
-                socket.gethostname()
-            )
-
             try:
                 manifest = file_manager.distribute_file(
                     file_path,
@@ -141,12 +178,19 @@ try:
                     print("Invalid selection.")
                     continue
 
-                file_manager.download_file(file_ids[selection], peer_sock)
+                file_manager.download_file(
+                    file_ids[selection],
+                    peer_sock,
+                    get_peers()
+                )
 
             except (ValueError, RuntimeError, OSError) as error:
                 print("Download error:", error)
 
         elif choice == "7":
+            lifecycle.replica_report()
+
+        elif choice == "8":
             break
 
         else:

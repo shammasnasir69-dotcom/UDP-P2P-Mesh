@@ -1,4 +1,4 @@
-"""6.3 – Replica Placement package."""
+"""Replica Placement package."""
 from .replica_placement import (
     ReplicaPlanner,
     RebalancePlan,
