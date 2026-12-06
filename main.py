@@ -7,6 +7,10 @@ import getpass
 
 import encryption
 
+import uuid
+import discovery
+import file_sharing
+
 from discovery import (
     start_discovery,
     get_peers,
@@ -15,8 +19,7 @@ from discovery import (
     receive_messages,
     send_message,
     send_group_message,
-    register_peer_callbacks,
-    PEER_ID
+    register_peer_callbacks
 )
 
 from file_sharing import FileSharingManager
@@ -47,10 +50,27 @@ peer_sock = create_peer_socket(peer_port)
 local_ip = socket.gethostbyname(socket.gethostname())
 
 # Create file-sharing manager
+# Create file-sharing manager with persistent peer identity
 storage_dir = f"peer_storage_{peer_port}"
+peer_id_file = os.path.join(storage_dir, "peer_id.txt")
+
+os.makedirs(storage_dir, exist_ok=True)
+
+if os.path.exists(peer_id_file):
+    with open(peer_id_file, "r") as f:
+        peer_id = int(f.read().strip())
+else:
+    peer_id = uuid.uuid4().int & 0xFFFFFFFF
+    with open(peer_id_file, "w") as f:
+        f.write(str(peer_id))
+
+discovery.PEER_ID = peer_id
+file_sharing.PEER_ID = peer_id
+
+print(f"Persistent Peer ID: {peer_id}")
 
 file_manager = FileSharingManager(
-    PEER_ID,
+    peer_id,
     storage_dir
 )
 

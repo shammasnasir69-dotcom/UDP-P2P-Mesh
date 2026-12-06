@@ -376,7 +376,7 @@ class JoinSyncManager:
                         )
                         if deleted:
                             result.chunks_deleted += 1
-                            log.info(
+                            log.debug(
                                 "[JoinSync] surplus replica of chunk %d deleted from peer %d ✓",
                                 chunk_idx, hpid,
                             )
@@ -754,7 +754,7 @@ class NetworkLifecycleManager:
 
             if self._fm.store.delete_chunk(file_id, chunk_idx):
                 self.deleted_count += 1
-                log.info("[NetJoin] surplus replica of chunk %d (%s) deleted ✓",
+                log.debug("[NetJoin] surplus replica of chunk %d (%s) deleted ✓",
                          chunk_idx, file_id[:12])
                 self._fm.broadcast_replica_update(
                     file_id, chunk_idx, alive, remove=[self.pid]

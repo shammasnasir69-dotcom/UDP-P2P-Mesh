@@ -131,12 +131,7 @@ class ReplicaPlanner:
                 f"Need at least {REPLICATION_FACTOR} peers for replication "
                 f"(got {len(peers)})"
             )
-        if len(peers) < 4:
-            print(
-                f"[ReplicaPlanner] WARNING: {len(peers)} peers is below the "
-                f"project minimum of 4.  Placement still works but no peer "
-                f"isolation is guaranteed."
-            )
+        # Peer discovery may temporarily have fewer than four peers.
         self._peers: List[dict] = _sorted_peers(peers)
 
     # ── Properties ────────────────────────────────────────────────────────────

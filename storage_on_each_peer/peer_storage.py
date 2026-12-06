@@ -36,6 +36,9 @@ import json
 import os
 import shutil
 import threading
+import msvcrt
+import time
+
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -55,6 +58,25 @@ def _chunk_filename(file_id: str, chunk_index: int) -> str:
 def _manifest_filename(file_id: str) -> str:
     return f"{file_id}.manifest.json"
 
+def _acquire_file_lock(lock_file):
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_file, "a+b")
+
+    while True:
+        try:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return fh
+        except OSError:
+            time.sleep(0.05)
+
+
+def _release_file_lock(fh):
+    try:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    finally:
+        fh.close()
 
 # ── PeerStore ─────────────────────────────────────────────────────────────────
 class PeerStore:
@@ -243,21 +265,37 @@ class PeerStore:
         return result
 
     # ── Manifest persistence ──────────────────────────────────────────────────
-    def store_manifest(self, manifest: FileManifest) -> Path:
-        """
-        Save a FileManifest to disk so this peer knows about the file even
-        before it holds any chunks.
 
-        Returns the path of the saved manifest file.
-        """
-        self._manifests.mkdir(parents=True, exist_ok=True)
-        dest = self._manifests / _manifest_filename(manifest.file_id)
+    def store_manifest(self, manifest: FileManifest) -> Path:
+        """Save a manifest safely across threads and peer processes."""
         import dataclasses
-        tmp = dest.with_suffix(".json.tmp")
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(dataclasses.asdict(manifest), fh, indent=2)
-        tmp.replace(dest)
-        return dest
+        import uuid
+
+        with self._lock:
+            self._manifests.mkdir(parents=True, exist_ok=True)
+
+            dest = self._manifests / _manifest_filename(manifest.file_id)
+            lock_path = dest.with_suffix(dest.suffix + ".lock")
+            file_lock = _acquire_file_lock(lock_path)
+
+            try:
+                tmp = dest.with_name(
+                    f"{dest.stem}.{uuid.uuid4().hex}.tmp"
+                )
+
+                try:
+                    with open(tmp, "w", encoding="utf-8") as fh:
+                        json.dump(dataclasses.asdict(manifest), fh, indent=2)
+
+                    os.replace(tmp, dest)
+                finally:
+                    if tmp.exists():
+                        tmp.unlink()
+
+                return dest
+            finally:
+                _release_file_lock(file_lock)
+
 
     def load_manifest(self, file_id: str) -> Optional[FileManifest]:
         """

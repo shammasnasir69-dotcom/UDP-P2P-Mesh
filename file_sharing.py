@@ -193,10 +193,6 @@ class FileSharingManager:
         success = False
 
         try:
-            print(
-                f"Sending chunk {chunk_index} to peer {peer_id} "
-                f"({len(fragments)} fragments)"
-            )
 
             # Send each fragment and wait for its individual ACK.
             for fragment in fragments:
@@ -411,9 +407,6 @@ class FileSharingManager:
 
             if success:
 
-                print(
-                    f"Stored chunk {chunk_index} of file {manifest.filename}"
-                )
 
                 stored_payload = json.dumps({
                     "file_id": file_id,
