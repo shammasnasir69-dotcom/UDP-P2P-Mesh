@@ -6,7 +6,6 @@ from .replica_placement import (
     REPLICATION_FACTOR,
     MIN_PEERS,
 )
-
 __all__ = [
     "ReplicaPlanner",
     "RebalancePlan",
