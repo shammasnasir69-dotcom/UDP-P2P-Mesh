@@ -1,42 +1,307 @@
-# UDP-P2P-Mesh
-Decentralized UDP-based group chat and distributed file sharing system
+# UDP P2P Mesh Network (EC-330 Computer Networks)
 
+Decentralized group chat and distributed file storage over UDP. No central server.
 
-## Real-socket integration of modules 6.4 and 6.5
+## Quick start (read this first)
 
-Parallel download, failover and join/departure handling now run over the real
-UDP sockets of the application (`main.py`), not only on `SimulatedPeer`.
+1. Install **Python 3** on Windows from python.org (tick "Add Python to PATH"). Check it:
 
-| Concern | Where | How it works over UDP |
+```bat
+py --version
+```
+
+2. Extract the project ZIP. Open the folder that contains `main.py`, click the address bar, type `cmd` and press Enter.
+
+3. Install the one dependency (needs internet, only once):
+
+```bat
+py -m pip install -r requirements.txt
+```
+
+4. Open at least four CMD windows in that folder. In each, run these two lines, using a **different port** in each window (`5001`, `5002`, `5003`, `5004`):
+
+```bat
+set P2P_SECRET=demo123
+py main.py 5001
+```
+
+5. Allow Python if Windows Firewall asks. After a few seconds, type `1` in any window. You should see the other three peers. The project is now running.
+
+6. To try it: type `3` to send a group message. To share a file, type `5` and enter its full path (without quotes). To download one, type `6` and enter its number. Type `8` to exit.
+
+**If something goes wrong**
+
+- `py` is not recognized: reinstall Python with the Python launcher included.
+- `No module named 'cryptography'`: run step 3 again.
+- Peers do not see each other: use the same secret in every window, a different port in each, and allow Python through the firewall.
+- Port already in use: close the old peer window using that port.
+
+The rest of this file explains how to test each feature.
+
+## Project overview
+
+- Discovery: UDP broadcast on port `5000` (every 3 s, peer timeout 10 s)
+- Peers: ports `5001`, `5002`, `5003`, `5004` (`5005` for the join test)
+- Chunk size 64 KB, 2 replicas per chunk, AES-256-GCM encryption
+
+All commands are for **Windows CMD**, run from the project folder.
+
+## 1. Setup
+
+```bat
+cd /d "D:\SEMESTER\SEMESTER 5\CN\CN PROJECT\UDP-P2P-Mesh"
+py -m pip install -r requirements.txt
+```
+
+## 2. Automated tests
+
+```bat
+py -m compileall -q .
+py -m unittest discover -v
+```
+
+Expected: `Ran 29 tests` and `OK` (includes the 7 replica repair tests).
+
+Run one group at a time:
+
+```bat
+py -m unittest tests.test_parallel_download -v
+py -m unittest tests.test_peer_lifecycle -v
+py -m unittest tests.test_replica_repair -v
+```
+
+Module checks:
+
+```bat
+py test_file_sharing.py
+py -m chunking_and_metadata.chunking_metadata
+py -m storage_on_each_peer.peer_storage
+py -m replica_placement.replica_placement
+py -m new_peers_and_departures.peer_lifecycle
+py -m reliability_and_parallel_download.parallel_download
+```
+
+The last command also runs a **simulated** packet-loss benchmark (0%, 5%, 10%).
+
+## 3. Start four peers
+
+Open four CMD windows in the project folder. Run one block in each.
+
+```bat
+set P2P_SECRET=demo123
+py main.py 5001
+```
+```bat
+set P2P_SECRET=demo123
+py main.py 5002
+```
+```bat
+set P2P_SECRET=demo123
+py main.py 5003
+```
+```bat
+set P2P_SECRET=demo123
+py main.py 5004
+```
+
+Without `P2P_SECRET`, the program asks for the secret. It must be the same on all peers.
+If Windows Firewall asks, allow Python.
+
+## 4. Menu
+
+| Input | Action | Further input |
 |---|---|---|
-| Parallel download | `FileSharingManager.download_file()` | Builds a `UdpPeer` per live replica holder and runs the §6.4 `DownloadScheduler` (thread pool) on them. |
-| Per-chunk transfer | `FileSharingManager.request_chunk_from_peer()` | `CHUNK_REQUEST` -> fragmented `CHUNK_DATA`, every fragment ACKed; request is retransmitted when fragments stall; holder answers `not_found` so failover is immediate. |
-| Failover | `ChunkWorker` (6.4) | A silent / dead / corrupt holder only fails the affected chunk, which moves to the other replica. Chunks missing on every replica are reported as unavailable. |
-| Membership events | `discovery.register_peer_callbacks()` | New peer, `LEAVE` and heartbeat timeout trigger `NetworkLifecycleManager`. |
-| Join (6.5) | `NetworkLifecycleManager.sync_after_join()` | Manifests pushed with `FILE_ANNOUNCE`; chunks of the new placement copied with `CHUNK_STORE`/`CHUNK_STORED`; surplus replicas deleted only after the new holders are confirmed. |
-| Departure (6.5) | `NetworkLifecycleManager.handle_departure()` | Under-replicated chunks are re-copied from a surviving holder to a new live peer; if fewer than 2 peers remain they are reported, not waited on. |
-| Placement bookkeeping | `MessageType.REPLICA_UPDATE` | Idempotent add/remove of one chunk holder, broadcast to all live peers. |
+| `1` | Show active peers | none |
+| `2` | Private message | peer ID, then message |
+| `3` | Group message | message |
+| `4` | Show stored files and chunks | none |
+| `5` | Distribute a file | full file path, without quotes |
+| `6` | Download a file | file number |
+| `7` | Show replica health | none |
+| `8` | Exit (graceful leave) | none |
 
-There is no central coordinator: for each chunk the live holder with the
-lowest `peer_id` performs the copy, so each transfer is done exactly once.
+## 5. Live tests
 
-New menu option **7. Show replica health** lists chunks with fewer than 2 live
-replicas. The in-process `SimulatedPeer`, `JoinSyncManager` and
-`DepartureManager` are kept for the unit tests in `tests/`.
+### 5.1 Discovery
+On every peer type `1`. Each should list the other three.
 
+### 5.2 Group chat and ordering
+On 5001, send these one after another:
 
-## Encryption (`encryption.py`)
+```text
+3
+message 1
+3
+message 2
+3
+message 3
+```
 
-Every UDP packet payload - private and group chat, manifests, file chunks,
-replica updates, heartbeats and LEAVE notices - is protected with
-**AES-256-GCM** (`pip install -r requirements.txt`).
+Expected: 5002, 5003 and 5004 show all three, in order, once each. 5001 shows `Group message delivered to 3/3 peers.`
+Each message is tried up to 3 times, 1 s apart.
 
-* All peers share one secret. Provide it with the `P2P_SECRET` environment
-  variable or type it at start-up; the 256-bit key is derived with
-  PBKDF2-HMAC-SHA256.
-* The packet header stays readable but is authenticated, so tampering,
-  spoofed senders and fake LEAVE messages are dropped silently.
-* Peers with a different secret (or plaintext peers) are ignored: they do not
-  appear in the peer list and cannot read or inject anything.
-* Limits: shared secret (no per-peer identity, no forward secrecy); only data
-  in transit is encrypted, chunks on disk are plaintext.
+### 5.3 Private message
+On 5001 type `2`, then the ID shown for port 5002, then `private test`.
+Only 5002 should show it.
+
+### 5.4 Share two files (at least 2 MB) from every peer
+In a fifth CMD window:
+
+```bat
+py -c "import os; [open('share_%d_%d.bin'%(p,i),'wb').write(os.urandom(2*1024*1024)) for p in range(5001,5005) for i in (1,2)]"
+```
+
+On each peer type `5`, then the path. Repeat for its second file.
+
+| Peer | Paths to enter |
+|---|---|
+| 5001 | `share_5001_1.bin`, `share_5001_2.bin` |
+| 5002 | `share_5002_1.bin`, `share_5002_2.bin` |
+| 5003 | `share_5003_1.bin`, `share_5003_2.bin` |
+| 5004 | `share_5004_1.bin`, `share_5004_2.bin` |
+
+Expected: `Remote failed copies: 0`.
+
+### 5.5 Check distribution and replicas
+Do this **before any download**, because a downloading peer keeps all the chunks it fetches.
+
+On each peer type `4`, then `7`. All files should show `OK`.
+
+In the fifth window:
+
+```bat
+dir /s peer_storage_5001\chunks
+py -c "import glob,json,os; ps=glob.glob('peer_storage_500*'); [print(m['filename'], 'chunks', m['chunk_count'], {p[-4:]: sum(os.path.exists(p+'/chunks/'+m['file_id']+'_'+str(i)+'.chunk') for i in range(m['chunk_count'])) for p in ps}, 'min copies', min(sum(os.path.exists(p+'/chunks/'+m['file_id']+'_'+str(i)+'.chunk') for p in ps) for i in range(m['chunk_count']))) for m in [json.load(open(f)) for f in glob.glob('peer_storage_5001/manifests/*.json')]]"
+```
+
+Expected: `min copies` is at least 2, and no peer's count equals the total number of chunks.
+
+### 5.6 New peer joins
+Open another window:
+
+```bat
+set P2P_SECRET=demo123
+py main.py 5005
+```
+
+Wait about 30 s, then type `4` (it has its share of chunks) and `7`.
+
+### 5.7 Multi-source download
+On 5005 type `6`, then the number of a `share_...` file.
+
+Expected: `Download SUCCESS`, `Hash OK : True`, and chunk sources from at least two peer IDs.
+
+Compare the hashes (change the file name to match):
+
+```bat
+certutil -hashfile share_5001_1.bin SHA256
+certutil -hashfile downloads\share_5001_1.bin SHA256
+```
+
+### 5.8 Source fails during a download
+This needs a larger file and slower serving, so that you have time to close a window.
+
+1. Exit all peers with `8`. In the fifth window, create an 8 MB file:
+
+```bat
+py -c "import os; open('big.bin','wb').write(os.urandom(8*1024*1024))"
+```
+
+2. Restart 5001 to 5004, adding this line **before** `py main.py`:
+
+```bat
+set P2P_TEST_SERVE_DELAY=5
+```
+
+3. On 5002 type `5`, then `big.bin`. Wait for the distribution result.
+4. On 5001 type `6`, then the number of `big.bin`.
+5. After about 8 seconds, close the **5003** window.
+
+Expected: many `could not supply chunk` messages, then `Download SUCCESS` and `Hash OK : True`. It takes about a minute.
+
+Afterwards, exit the peers and clear the delay in each window:
+
+```bat
+set P2P_TEST_SERVE_DELAY=
+```
+
+### 5.9 Graceful leave and crash
+- Graceful: type `8` on 5004. Others show `Peer left the network`.
+- Crash: close the 5003 window. Others report it after about 10 s.
+
+With at least two peers still running, wait about 30 s and type `7`. Files should return to `OK`. A chunk is lost if every peer holding it goes down before it is copied again.
+
+### 5.10 Encryption
+Start a peer with a different secret:
+
+```bat
+set P2P_SECRET=wrong
+py main.py 5006
+```
+
+Expected: it does not see the other peers, and they do not see it.
+
+## 6. Additional features
+
+Beyond the basic requirements, the project has the features below. Private messages (5.3), encryption (5.10) and re-replication after a leave or crash (5.9) are tested above.
+
+For 6.1 to 6.4, run four peers with at least one file distributed (5.4). Run the `py -c` commands in the fifth window.
+
+### 6.1 Damaged chunk is detected and repaired
+Damage one chunk on 5002:
+
+```bat
+py -c "import glob; f=glob.glob('peer_storage_5002/chunks/*.chunk')[0]; open(f,'wb').write(b'bad'); print(f)"
+```
+
+Wait about 70 s (the peer removes the bad copy and the chunk is copied again), then check every stored chunk against its hash:
+
+```bat
+py -c "import glob,json,hashlib,os; h={m['file_id']:m['chunk_hashes'] for m in (json.load(open(f)) for f in glob.glob('peer_storage_500*/manifests/*.json'))}; bad=[c for c in glob.glob('peer_storage_500*/chunks/*.chunk') for i,n in [os.path.basename(c)[:-6].rsplit('_',1)] if hashlib.sha256(open(c,'rb').read()).hexdigest()!=h[i][int(n)]]; print('damaged:',bad)"
+```
+
+Expected: `damaged: []`, and option `7` shows `OK`.
+
+### 6.2 Unregistered chunks are recovered
+Type `8` on 5003, then in the fifth window:
+
+```bat
+del peer_storage_5003\index.json
+```
+
+Restart 5003, wait about 70 s, then type `4`. Its chunks should be listed again. Type `7`: all files `OK`.
+
+### 6.3 Persistent peer identity
+Note the `Persistent Peer ID` of 5002, type `8`, and start it again. The ID is the same.
+
+```bat
+type peer_storage_5002\peer_id.txt
+```
+
+### 6.4 Storage view and replica health
+Type `4` to list the chunk numbers held by a peer. Type `7` to list any chunk with fewer than 2 live replicas.
+
+### 6.5 Packet-loss measurements (simulated)
+
+```bat
+py -m reliability_and_parallel_download.parallel_download
+```
+
+Expected: average time, throughput and retransmissions at 0%, 5% and 10% loss. Use these as simulated results in your report, not as live network results.
+
+## 7. Reset test data (optional)
+
+This **deletes** peer IDs, stored chunks and downloads. Close all peers first and back up anything you need.
+
+```bat
+for /d %d in (peer_storage_500*) do rmdir /s /q "%d"
+rmdir /s /q downloads
+del share_*.bin
+```
+
+## 8. Limitations
+
+- No congestion control.
+- One shared secret; chunks on disk are not encrypted.
+- Live packet loss is not injected; the loss benchmark is simulated.
+- `P2P_TEST_SERVE_DELAY` is for testing only.

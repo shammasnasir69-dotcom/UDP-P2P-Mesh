@@ -94,6 +94,7 @@ register_peer_callbacks(
 )
 
 discovery_sock = start_discovery(peer_port)
+lifecycle.start_periodic_repair()
 
 # Start receiver with file-sharing handler
 threading.Thread(

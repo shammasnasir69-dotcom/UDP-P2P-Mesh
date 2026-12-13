@@ -644,6 +644,8 @@ class NetworkLifecycleManager:
                 return
         if result.chunks_sent or result.under_replicated:
             result.print_summary()
+        time.sleep(self.JOIN_SETTLE_S)      # let manifests reach every peer
+        self._safe_repair()
 
     def sync_after_join(self, new_pid: int) -> JoinSyncResult:
         t0     = time.monotonic()
@@ -751,6 +753,8 @@ class NetworkLifecycleManager:
                 return                      # new holders not confirmed yet
             if len(assigned) < REPLICATION_FACTOR:
                 return
+            if not self._holders_really_have(file_id, chunk_idx, assigned, alive):
+                return                      # stale metadata: keep our copy
 
             if self._fm.store.delete_chunk(file_id, chunk_idx):
                 self.deleted_count += 1
@@ -759,6 +763,93 @@ class NetworkLifecycleManager:
                 self._fm.broadcast_replica_update(
                     file_id, chunk_idx, alive, remove=[self.pid]
                 )
+
+    def _holders_really_have(self, file_id, chunk_idx, holder_ids, alive) -> bool:
+        """Fetch and hash-check the chunk from each holder before we delete
+        our own copy; a manifest entry alone is not proof."""
+        manifest = self._fm.store.load_manifest(file_id)
+        return all(
+            self._fm.request_chunk_from_peer(
+                pid, alive[pid]["ip"], alive[pid]["port"], file_id,
+                chunk_idx, manifest.chunk_hashes[chunk_idx],
+            ) is not None
+            for pid in holder_ids
+        )
+
+    # ── REPAIR: make metadata match the disk, then restore 2 replicas ─────
+    def reconcile_local(self) -> None:
+        """Advertise every hash-verified chunk on this disk (including
+        unregistered ones) and withdraw claims for missing/corrupt ones."""
+        alive = self._alive()
+        me = {"peer_id": self.pid, "addr": self._addr, "port": self._port}
+        store = self._fm.store
+        for m in self._manifests():
+            for idx, expected in enumerate(m.chunk_hashes):
+                try:
+                    data = store.load_chunk(m.file_id, idx)
+                except FileNotFoundError:
+                    data = None
+                valid = (data is not None
+                         and hashlib.sha256(data).hexdigest() == expected)
+                if data is not None and not valid:
+                    store.delete_chunk(m.file_id, idx)      # unusable bytes
+                if valid:
+                    if not store.has_chunk(m.file_id, idx):
+                        store.store_chunk(m.file_id, idx, data, expected)
+                    self._fm.broadcast_replica_update(
+                        m.file_id, idx, alive, add=[me])
+                elif self.pid in self._holder_ids(m.file_id, idx):
+                    self._fm.broadcast_replica_update(
+                        m.file_id, idx, alive, remove=[self.pid])
+                else:
+                    continue
+                time.sleep(0.002)           # do not flood UDP receive buffers
+
+    def repair_under_replicated(self) -> list:
+        """The lowest live holder copies weak chunks to another live peer.
+        Returns [(file_id, chunk_index)] still below the replication factor."""
+        alive = self._alive()
+        live_ids = set(alive) | {self.pid}
+        weak = []
+        for m in self._manifests():
+            for idx in range(m.chunk_count):
+                holders = self._holder_ids(m.file_id, idx) & live_ids
+                if len(holders) >= REPLICATION_FACTOR:
+                    continue
+                count = len(holders)
+                if holders and min(holders) == self.pid \
+                        and self._fm.store.has_chunk(m.file_id, idx):
+                    data = self._fm.store.load_chunk(m.file_id, idx)
+                    for target in sorted(set(alive) - holders):
+                        if count >= REPLICATION_FACTOR:
+                            break
+                        if self._send_chunk(m, idx, data, target, alive):
+                            count += 1
+                            self._fm.broadcast_replica_update(
+                                m.file_id, idx, alive,
+                                add=[{"peer_id": target,
+                                      "addr": alive[target]["ip"],
+                                      "port": alive[target]["port"]}])
+                if count < REPLICATION_FACTOR:
+                    weak.append((m.file_id, idx))
+        return weak
+
+    def _safe_repair(self) -> None:
+        with self._work_lock:
+            try:
+                self.reconcile_local()
+                time.sleep(1.0)             # hear the other peers' holdings
+                self.repair_under_replicated()
+            except Exception as exc:
+                log.error("[Repair] failed: %s", exc)
+
+    def start_periodic_repair(self, interval: float = 30.0) -> None:
+        """Heals orphaned chunks and lost REPLICA_UPDATE datagrams."""
+        def loop():
+            while True:
+                time.sleep(interval)
+                self._safe_repair()
+        threading.Thread(target=loop, daemon=True).start()
 
     # ── LEAVE / crash ─────────────────────────────────────────────────────
     def on_peer_left(self, peer_id: int, details: dict, reason: str = "leave") -> None:

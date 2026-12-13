@@ -176,7 +176,8 @@ class PeerStore:
 
         dest = self._chunk_path(file_id, chunk_index)
         # Write chunk file outside the lock (large I/O, no index contention)
-        tmp  = dest.with_suffix(".chunk.tmp")
+        # Unique temp name: two threads may receive the same chunk at once.
+        tmp  = dest.with_name(f"{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             with open(tmp, "wb") as fh:
                 fh.write(data)
@@ -287,7 +288,16 @@ class PeerStore:
                     with open(tmp, "w", encoding="utf-8") as fh:
                         json.dump(dataclasses.asdict(manifest), fh, indent=2)
 
-                    os.replace(tmp, dest)
+                    # Windows refuses to replace a file that another handle
+                    # (antivirus, indexer, reader) has open: retry briefly.
+                    for attempt in range(40):
+                        try:
+                            os.replace(tmp, dest)
+                            break
+                        except PermissionError:
+                            if attempt == 39:
+                                raise
+                            time.sleep(0.05)
                 finally:
                     if tmp.exists():
                         tmp.unlink()
@@ -304,8 +314,15 @@ class PeerStore:
         path = self._manifests / _manifest_filename(file_id)
         if not path.is_file():
             return None
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+        # Readers take the same locks as writers, so a manifest is never open
+        # while os.replace() targets it (the cause of WinError 5).
+        with self._lock:
+            file_lock = _acquire_file_lock(path.with_suffix(path.suffix + ".lock"))
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            finally:
+                _release_file_lock(file_lock)
         return FileManifest(**data)
 
     def list_files(self) -> List[str]:
