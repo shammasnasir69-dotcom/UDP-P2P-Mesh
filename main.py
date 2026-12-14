@@ -1,5 +1,6 @@
+# pyright: reportOptionalMemberAccess=false
 
-import sys
+import sys  
 import threading
 import socket
 import os

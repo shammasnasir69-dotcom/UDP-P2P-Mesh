@@ -1,35 +1,3 @@
-"""
-6.3 – Replica Placement
-=======================
-Assigns exactly 2 distinct replica holders per chunk, spread evenly across
-at least 4 peers, using a stable ordered peer list.
-
-Spec (from project document §6.3):
-  • N peers, N ≥ 4; 2 replicas per chunk.
-  • Chunk i goes to peer  i mod N  and peer  (i + 1) mod N.
-  • The ordered peer list is sorted and stable so every node computes the
-    same assignment independently (no central coordinator needed).
-  • The two holders are always distinct because N ≥ 4 > 2.
-  • No single peer holds a complete file.
-  • Minimum replication peers: REPLICATION_FACTOR (2); fails gracefully when
-    N < REPLICATION_FACTOR.
-  • Membership changes trigger a rebalance plan: copy → wait for
-    CHUNK_STORED confirmation → delete old replica (never the reverse).
-
-Public API
-----------
-  ReplicaPlanner(peers)
-      .peers                                 → sorted list of peer dicts
-      .assign(chunk_index)                   → list[dict]  (2 holders)
-      .assign_all(chunk_count)               → list[list[dict]]
-      .update_manifest(manifest)             → FileManifest  (replicas filled)
-      .rebalance(old_peers, new_peers, manifest)
-          → RebalancePlan (what to copy, what to delete)
-
-  Peer dict schema (matches Shammas's protocol.py peer records):
-      { "peer_id": int,  "addr": str,  "port": int }
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field, asdict

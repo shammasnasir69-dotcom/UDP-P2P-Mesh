@@ -1,34 +1,3 @@
-"""
-6.2 – Storage on Each Peer
-==========================
-Manages each peer's local chunk store: writing, reading, verifying, and
-listing chunks.  Every chunk file is named  <file_id>_<chunk_index>.chunk
-so names never collide across files or peers.  A lightweight peer-level
-manifest tracks which chunks this peer actually holds.
-
-Spec (from project document §6.2):
-  • Each peer has its own storage directory and a small persistent manifest.
-  • Name chunk files: <file_id>_<chunk_index>.chunk
-  • Verify chunk hash before accepting any chunk.
-  • The original file may stay privately with its owner but does NOT count
-    as part of the distributed store.
-  • In the demo, show the chunk-store directories.  
-
-Public API
-----------
-  PeerStore(storage_dir)          – create / attach to a local store
-      .store_chunk(file_id, chunk_index, data, expected_hash) -> bool
-      .load_chunk(file_id, chunk_index)                       -> bytes
-      .has_chunk(file_id, chunk_index)                        -> bool
-      .delete_chunk(file_id, chunk_index)                     -> bool
-      .verify_chunk(file_id, chunk_index)                     -> bool
-      .list_chunks(file_id=None)  -> list[tuple[str, int]]
-      .store_manifest(manifest)
-      .load_manifest(file_id)     -> FileManifest | None
-      .list_files()               -> list[str]   (file_ids)
-      .stats()                    -> dict
-"""
-
 from __future__ import annotations
 
 import hashlib

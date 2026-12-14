@@ -323,3 +323,6 @@ rm -f share_*.bin big.bin
 - `P2P_TEST_SERVE_DELAY` is for testing only.
 - Run **all peers inside WSL2**. WSL2 has its own virtual network, so mixing WSL2 peers with Windows peers will usually break discovery (the `255.255.255.255` broadcast does not cross between them).
 - File locking uses `msvcrt` on Windows and `fcntl` on Linux/WSL; the code picks the right one automatically.
+
+/mnt/c/Users/Digital Technologies/Desktop/5 semester/cg/lab reports/Baig lab CG 5.docx
+/mnt/c/Users/Digital Technologies/Desktop/5 semester/cg/lab reports/lab 2 cg.pdf

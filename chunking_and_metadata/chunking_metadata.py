@@ -1,35 +1,3 @@
-"""
-6.1 – Chunking and Metadata
-===========================
-Splits a file into 64 KiB logical chunks, computes SHA-256 hashes for every
-chunk and for the whole file, and builds a JSON manifest that carries all
-metadata needed by the distributed store.
-
-Spec (from project document §6.1):
-  • Chunk size  : 64 KiB = 65 536 bytes (logical chunk)
-  • Datagram MTU: ~1 000 bytes (chunks are segmented further for UDP transport)
-  • file_id     : SHA-256 of the whole file (hex string)
-  • Manifest fields per file:
-        filename, total_bytes, file_id (full-file hash), chunk_size,
-        chunk_count, chunk_hashes (list of hex strings),
-        replicas (list of lists – filled in later by replica_placement.py)
-
-Public API
-----------
-  split_file(path, chunk_size=CHUNK_SIZE)
-      -> FileManifest (dataclass)
-
-  save_manifest(manifest, storage_dir)
-  load_manifest(file_id, storage_dir)
-      -> FileManifest
-
-  fragment_chunk(chunk_data, file_id, chunk_index, mtu=DATAGRAM_MTU)
-      -> list[ChunkFragment]  (ready to send over UDP)
-
-  reassemble_fragments(fragments)
-      -> bytes  (the original chunk_data)
-"""
-
 from __future__ import annotations
 
 import hashlib

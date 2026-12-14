@@ -1,58 +1,3 @@
-"""
-6.4 – Reliability and Parallel Download
-========================================
-Implements the reliable, concurrent multi-source chunk download engine described
-in §6.4 of the project document.
-
-Design decisions (all consistent with §6.4):
-─────────────────────────────────────────────
-• Transfer ID       : 8-byte random token that distinguishes concurrent downloads
-                      of the same or different files; encoded in every fragment's
-                      extended header so the receiver can demultiplex.
-• Fragment header   : 16 bytes (re-used from §6.1 ChunkFragment) PLUS a
-                      4-byte transfer_id suffix → 20-byte total wire header.
-                      This keeps compatibility with the §6.1 wire format while
-                      adding the identifier needed for concurrent transfers.
-• ACK model         : per-fragment ACK (simple, matches the project's reliable-UDP
-                      style).  A missing ACK triggers per-fragment retransmission
-                      after FRAG_TIMEOUT seconds (up to MAX_RETRIES attempts).
-• Thread pool       : concurrent.futures.ThreadPoolExecutor with MAX_WORKERS
-                      threads.  Each worker owns one (chunk_index, source_peer)
-                      pair.  At least 2 different chunks go to 2 different peers
-                      simultaneously to satisfy the §6.4 requirement.
-• Failover          : if a chunk worker times out or raises, the scheduler picks
-                      the other replica holder and retries.  Already-verified
-                      chunks are NEVER re-downloaded (idempotent write to PeerStore).
-• Unavailable       : if both replicas are gone the downloader records the chunk
-                      as unavailable and reports it without hanging.
-• Assembly          : after all chunks are verified they are concatenated in
-                      chunk-index order and the full-file SHA-256 is checked.
-
-Transport note:
-  The scheduler works against any "source" object exposing ``peer_id`` and
-  ``fetch_chunk(file_id, chunk_index, transfer_id, expected_hash,
-  retry_counter)``.  Two implementations exist:
-    * SimulatedPeer – in-process stand-in used by the unit tests.
-    * UdpPeer       – REAL UDP source.  It sends CHUNK_REQUEST datagrams
-                      through the application's peer socket and receives the
-                      fragments (CHUNK_DATA) via FileSharingManager, which
-                      is used by file_sharing.FileSharingManager.download_file().
-
-Public API
-──────────
-  DownloadScheduler(manifest, peer_stores, peers, local_store, ...)
-      .download()  → DownloadResult
-
-  DownloadResult
-      .success        → bool
-      .output_path    → Path | None
-      .full_hash_ok   → bool
-      .unavailable    → list[int]   (chunk indices that could not be fetched)
-      .stats          → dict        (timing, retransmissions, throughput)
-
-  SimulatedPeer(peer_id, store)   – test helper; replace with real transport
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -838,4 +783,4 @@ if __name__ == "__main__":
     # Clean up temporary files
     tmp_file.unlink()
     shutil.rmtree(base_tmp)
-    print("\n[6.4] All checks passed")
+    print("\n[6.4] All checks passed")
