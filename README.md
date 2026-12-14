@@ -2,39 +2,53 @@
 
 Decentralized group chat and distributed file storage over UDP. No central server.
 
-## Quick start (read this first)
+## Quick start (WSL2)
 
-1. Install **Python 3** on Windows from python.org (tick "Add Python to PATH"). Check it:
+1. Open **WSL2** (Ubuntu) and check Python 3:
 
-```bat
-py --version
+```bash
+python3 --version
 ```
 
-2. Extract the project ZIP. Open the folder that contains `main.py`, click the address bar, type `cmd` and press Enter.
+2. Go to the project folder (the one that contains `main.py`). Quote the path if it has spaces:
+
+```bash
+cd "/mnt/e/cn project/UDP-P2P-Mesh"
+```
 
 3. Install the one dependency (needs internet, only once):
 
-```bat
-py -m pip install -r requirements.txt
+```bash
+pip3 install -r requirements.txt
 ```
 
-4. Open at least four CMD windows in that folder. In each, run these two lines, using a **different port** in each window (`5001`, `5002`, `5003`, `5004`):
+If you get `externally-managed-environment`, use a virtual environment instead (then run `source venv/bin/activate` in every terminal before `python3 main.py`):
 
-```bat
-set P2P_SECRET=demo123
-py main.py 5001
+```bash
+sudo apt install -y python3-venv
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
 ```
 
-5. Allow Python if Windows Firewall asks. After a few seconds, type `1` in any window. You should see the other three peers. The project is now running.
+4. Open at least four WSL terminals in that folder. In each, run these two lines, using a **different port** in each (`5001`, `5002`, `5003`, `5004`):
+
+```bash
+export P2P_SECRET=demo123
+python3 main.py 5001
+```
+
+5. After a few seconds, type `1` in any terminal. You should see the other three peers. The project is now running.
 
 6. To try it: type `3` to send a group message. To share a file, type `5` and enter its full path (without quotes). To download one, type `6` and enter its number. Type `8` to exit.
 
 **If something goes wrong**
 
-- `py` is not recognized: reinstall Python with the Python launcher included.
-- `No module named 'cryptography'`: run step 3 again.
-- Peers do not see each other: use the same secret in every window, a different port in each, and allow Python through the firewall.
-- Port already in use: close the old peer window using that port.
+- `python3: command not found`: run `sudo apt update && sudo apt install -y python3 python3-pip`.
+- `No module named 'cryptography'`: run step 3 again (and activate the venv if you use one).
+- Peers do not see each other: use the same secret in every terminal, a different port in each, and run **all peers inside WSL2** (see Limitations).
+- Port already in use: close the old peer terminal using that port.
+- `Failed to start the systemd user session` at WSL startup: harmless, ignore it.
 
 The rest of this file explains how to test each feature.
 
@@ -44,68 +58,70 @@ The rest of this file explains how to test each feature.
 - Peers: ports `5001`, `5002`, `5003`, `5004` (`5005` for the join test)
 - Chunk size 64 KB, 2 replicas per chunk, AES-256-GCM encryption
 
-All commands are for **Windows CMD**, run from the project folder.
+All commands are for **WSL2 (bash)**, run from the project folder.
 
 ## 1. Setup
 
-```bat
-cd /d "D:\SEMESTER\SEMESTER 5\CN\CN PROJECT\UDP-P2P-Mesh"
-py -m pip install -r requirements.txt
+```bash
+cd "/mnt/e/cn project/UDP-P2P-Mesh"
+pip3 install -r requirements.txt
 ```
+
+Tip: the project also works from `/mnt/e/...`, but disk access there is slow. For faster file transfers, copy the project into your Linux home (`cp -r "/mnt/e/cn project/UDP-P2P-Mesh" ~/` then `cd ~/UDP-P2P-Mesh`).
 
 ## 2. Automated tests
 
-```bat
-py -m compileall -q .
-py -m unittest discover -v
+```bash
+python3 -m compileall -q .
+python3 -m unittest discover -v
 ```
 
-Expected: `Ran 29 tests` and `OK` (includes the 7 replica repair tests).
+Expected: `OK` with no failures (the full suite is 29 tests, including the 7 replica repair tests).
 
 Run one group at a time:
 
-```bat
-py -m unittest tests.test_parallel_download -v
-py -m unittest tests.test_peer_lifecycle -v
-py -m unittest tests.test_replica_repair -v
+```bash
+python3 -m unittest tests.test_parallel_download -v
+python3 -m unittest tests.test_peer_lifecycle -v
+python3 -m unittest tests.test_replica_repair -v
 ```
 
 Module checks:
 
-```bat
-py test_file_sharing.py
-py -m chunking_and_metadata.chunking_metadata
-py -m storage_on_each_peer.peer_storage
-py -m replica_placement.replica_placement
-py -m new_peers_and_departures.peer_lifecycle
-py -m reliability_and_parallel_download.parallel_download
+```bash
+python3 test_file_sharing.py
+python3 -m chunking_and_metadata.chunking_metadata
+python3 -m storage_on_each_peer.peer_storage
+python3 -m replica_placement.replica_placement
+python3 -m new_peers_and_departures.peer_lifecycle
+python3 -m reliability_and_parallel_download.parallel_download
 ```
 
 The last command also runs a **simulated** packet-loss benchmark (0%, 5%, 10%).
 
 ## 3. Start four peers
 
-Open four CMD windows in the project folder. Run one block in each.
+Open four WSL terminals in the project folder. Run one block in each.
 
-```bat
-set P2P_SECRET=demo123
-py main.py 5001
+```bash
+export P2P_SECRET=demo123
+python3 main.py 5001
 ```
-```bat
-set P2P_SECRET=demo123
-py main.py 5002
+```bash
+export P2P_SECRET=demo123
+python3 main.py 5002
 ```
-```bat
-set P2P_SECRET=demo123
-py main.py 5003
+```bash
+export P2P_SECRET=demo123
+python3 main.py 5003
 ```
-```bat
-set P2P_SECRET=demo123
-py main.py 5004
+```bash
+export P2P_SECRET=demo123
+python3 main.py 5004
 ```
 
 Without `P2P_SECRET`, the program asks for the secret. It must be the same on all peers.
-If Windows Firewall asks, allow Python.
+`export` only lasts for that terminal, so repeat it in every new terminal. You can also use one line: `P2P_SECRET=demo123 python3 main.py 5001`.
 
 ## 4. Menu
 
@@ -145,10 +161,10 @@ On 5001 type `2`, then the ID shown for port 5002, then `private test`.
 Only 5002 should show it.
 
 ### 5.4 Share two files (at least 2 MB) from every peer
-In a fifth CMD window:
+In a fifth WSL terminal, in the project folder:
 
-```bat
-py -c "import os; [open('share_%d_%d.bin'%(p,i),'wb').write(os.urandom(2*1024*1024)) for p in range(5001,5005) for i in (1,2)]"
+```bash
+python3 -c "import os; [open('share_%d_%d.bin'%(p,i),'wb').write(os.urandom(2*1024*1024)) for p in range(5001,5005) for i in (1,2)]"
 ```
 
 On each peer type `5`, then the path. Repeat for its second file.
@@ -167,21 +183,21 @@ Do this **before any download**, because a downloading peer keeps all the chunks
 
 On each peer type `4`, then `7`. All files should show `OK`.
 
-In the fifth window:
+In the fifth terminal:
 
-```bat
-dir /s peer_storage_5001\chunks
-py -c "import glob,json,os; ps=glob.glob('peer_storage_500*'); [print(m['filename'], 'chunks', m['chunk_count'], {p[-4:]: sum(os.path.exists(p+'/chunks/'+m['file_id']+'_'+str(i)+'.chunk') for i in range(m['chunk_count'])) for p in ps}, 'min copies', min(sum(os.path.exists(p+'/chunks/'+m['file_id']+'_'+str(i)+'.chunk') for p in ps) for i in range(m['chunk_count']))) for m in [json.load(open(f)) for f in glob.glob('peer_storage_5001/manifests/*.json')]]"
+```bash
+ls -l peer_storage_5001/chunks
+python3 -c "import glob,json,os; ps=glob.glob('peer_storage_500*'); [print(m['filename'], 'chunks', m['chunk_count'], {p[-4:]: sum(os.path.exists(p+'/chunks/'+m['file_id']+'_'+str(i)+'.chunk') for i in range(m['chunk_count'])) for p in ps}, 'min copies', min(sum(os.path.exists(p+'/chunks/'+m['file_id']+'_'+str(i)+'.chunk') for p in ps) for i in range(m['chunk_count']))) for m in [json.load(open(f)) for f in glob.glob('peer_storage_5001/manifests/*.json')]]"
 ```
 
 Expected: `min copies` is at least 2, and no peer's count equals the total number of chunks.
 
 ### 5.6 New peer joins
-Open another window:
+Open another WSL terminal:
 
-```bat
-set P2P_SECRET=demo123
-py main.py 5005
+```bash
+export P2P_SECRET=demo123
+python3 main.py 5005
 ```
 
 Wait about 30 s, then type `4` (it has its share of chunks) and `7`.
@@ -193,50 +209,51 @@ Expected: `Download SUCCESS`, `Hash OK : True`, and chunk sources from at least 
 
 Compare the hashes (change the file name to match):
 
-```bat
-certutil -hashfile share_5001_1.bin SHA256
-certutil -hashfile downloads\share_5001_1.bin SHA256
+```bash
+sha256sum share_5001_1.bin downloads/share_5001_1.bin
 ```
+
+The two hashes must be identical.
 
 ### 5.8 Source fails during a download
-This needs a larger file and slower serving, so that you have time to close a window.
+This needs a larger file and slower serving, so that you have time to close a terminal.
 
-1. Exit all peers with `8`. In the fifth window, create an 8 MB file:
+1. Exit all peers with `8`. In the fifth terminal, create an 8 MB file:
 
-```bat
-py -c "import os; open('big.bin','wb').write(os.urandom(8*1024*1024))"
+```bash
+python3 -c "import os; open('big.bin','wb').write(os.urandom(8*1024*1024))"
 ```
 
-2. Restart 5001 to 5004, adding this line **before** `py main.py`:
+2. Restart 5001 to 5004, adding this line **before** `python3 main.py`:
 
-```bat
-set P2P_TEST_SERVE_DELAY=5
+```bash
+export P2P_TEST_SERVE_DELAY=5
 ```
 
 3. On 5002 type `5`, then `big.bin`. Wait for the distribution result.
 4. On 5001 type `6`, then the number of `big.bin`.
-5. After about 8 seconds, close the **5003** window.
+5. After about 8 seconds, close the **5003** terminal.
 
 Expected: many `could not supply chunk` messages, then `Download SUCCESS` and `Hash OK : True`. It takes about a minute.
 
-Afterwards, exit the peers and clear the delay in each window:
+Afterwards, exit the peers and clear the delay in each terminal:
 
-```bat
-set P2P_TEST_SERVE_DELAY=
+```bash
+unset P2P_TEST_SERVE_DELAY
 ```
 
 ### 5.9 Graceful leave and crash
 - Graceful: type `8` on 5004. Others show `Peer left the network`.
-- Crash: close the 5003 window. Others report it after about 10 s.
+- Crash: close the 5003 terminal. Others report it after about 10 s.
 
 With at least two peers still running, wait about 30 s and type `7`. Files should return to `OK`. A chunk is lost if every peer holding it goes down before it is copied again.
 
 ### 5.10 Encryption
 Start a peer with a different secret:
 
-```bat
-set P2P_SECRET=wrong
-py main.py 5006
+```bash
+export P2P_SECRET=wrong
+python3 main.py 5006
 ```
 
 Expected: it does not see the other peers, and they do not see it.
@@ -245,28 +262,28 @@ Expected: it does not see the other peers, and they do not see it.
 
 Beyond the basic requirements, the project has the features below. Private messages (5.3), encryption (5.10) and re-replication after a leave or crash (5.9) are tested above.
 
-For 6.1 to 6.4, run four peers with at least one file distributed (5.4). Run the `py -c` commands in the fifth window.
+For 6.1 to 6.4, run four peers with at least one file distributed (5.4). Run the `python3 -c` commands in the fifth terminal.
 
 ### 6.1 Damaged chunk is detected and repaired
 Damage one chunk on 5002:
 
-```bat
-py -c "import glob; f=glob.glob('peer_storage_5002/chunks/*.chunk')[0]; open(f,'wb').write(b'bad'); print(f)"
+```bash
+python3 -c "import glob; f=glob.glob('peer_storage_5002/chunks/*.chunk')[0]; open(f,'wb').write(b'bad'); print(f)"
 ```
 
 Wait about 70 s (the peer removes the bad copy and the chunk is copied again), then check every stored chunk against its hash:
 
-```bat
-py -c "import glob,json,hashlib,os; h={m['file_id']:m['chunk_hashes'] for m in (json.load(open(f)) for f in glob.glob('peer_storage_500*/manifests/*.json'))}; bad=[c for c in glob.glob('peer_storage_500*/chunks/*.chunk') for i,n in [os.path.basename(c)[:-6].rsplit('_',1)] if hashlib.sha256(open(c,'rb').read()).hexdigest()!=h[i][int(n)]]; print('damaged:',bad)"
+```bash
+python3 -c "import glob,json,hashlib,os; h={m['file_id']:m['chunk_hashes'] for m in (json.load(open(f)) for f in glob.glob('peer_storage_500*/manifests/*.json'))}; bad=[c for c in glob.glob('peer_storage_500*/chunks/*.chunk') for i,n in [os.path.basename(c)[:-6].rsplit('_',1)] if hashlib.sha256(open(c,'rb').read()).hexdigest()!=h[i][int(n)]]; print('damaged:',bad)"
 ```
 
 Expected: `damaged: []`, and option `7` shows `OK`.
 
 ### 6.2 Unregistered chunks are recovered
-Type `8` on 5003, then in the fifth window:
+Type `8` on 5003, then in the fifth terminal:
 
-```bat
-del peer_storage_5003\index.json
+```bash
+rm peer_storage_5003/index.json
 ```
 
 Restart 5003, wait about 70 s, then type `4`. Its chunks should be listed again. Type `7`: all files `OK`.
@@ -274,8 +291,8 @@ Restart 5003, wait about 70 s, then type `4`. Its chunks should be listed again.
 ### 6.3 Persistent peer identity
 Note the `Persistent Peer ID` of 5002, type `8`, and start it again. The ID is the same.
 
-```bat
-type peer_storage_5002\peer_id.txt
+```bash
+cat peer_storage_5002/peer_id.txt
 ```
 
 ### 6.4 Storage view and replica health
@@ -283,8 +300,8 @@ Type `4` to list the chunk numbers held by a peer. Type `7` to list any chunk wi
 
 ### 6.5 Packet-loss measurements (simulated)
 
-```bat
-py -m reliability_and_parallel_download.parallel_download
+```bash
+python3 -m reliability_and_parallel_download.parallel_download
 ```
 
 Expected: average time, throughput and retransmissions at 0%, 5% and 10% loss. Use these as simulated results in your report, not as live network results.
@@ -293,10 +310,9 @@ Expected: average time, throughput and retransmissions at 0%, 5% and 10% loss. U
 
 This **deletes** peer IDs, stored chunks and downloads. Close all peers first and back up anything you need.
 
-```bat
-for /d %d in (peer_storage_500*) do rmdir /s /q "%d"
-rmdir /s /q downloads
-del share_*.bin
+```bash
+rm -rf peer_storage_500* downloads
+rm -f share_*.bin big.bin
 ```
 
 ## 8. Limitations
@@ -305,3 +321,5 @@ del share_*.bin
 - One shared secret; chunks on disk are not encrypted.
 - Live packet loss is not injected; the loss benchmark is simulated.
 - `P2P_TEST_SERVE_DELAY` is for testing only.
+- Run **all peers inside WSL2**. WSL2 has its own virtual network, so mixing WSL2 peers with Windows peers will usually break discovery (the `255.255.255.255` broadcast does not cross between them).
+- File locking uses `msvcrt` on Windows and `fcntl` on Linux/WSL; the code picks the right one automatically.

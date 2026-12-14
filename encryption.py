@@ -13,7 +13,7 @@ All peers share one secret (passphrase). From it a 256-bit key is derived
                       sender, or fake a LEAVE message (its packets are
                       silently dropped).
 
-The 14-byte packet header (version, type, sender id, sequence number,
+The 14-byte packet header (version, type, sender id, sequence number,   
 length) stays readable but is bound to the ciphertext as GCM "associated
 data", so it cannot be altered without detection.
 

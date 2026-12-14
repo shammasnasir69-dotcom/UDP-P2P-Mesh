@@ -35,14 +35,19 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import threading
-import msvcrt
 import time
 
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 from chunking_and_metadata import FileManifest
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -65,7 +70,10 @@ def _acquire_file_lock(lock_file):
     while True:
         try:
             fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            if sys.platform == "win32":
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fh
         except OSError:
             time.sleep(0.05)
@@ -74,7 +82,10 @@ def _acquire_file_lock(lock_file):
 def _release_file_lock(fh):
     try:
         fh.seek(0)
-        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        if sys.platform == "win32":
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     finally:
         fh.close()
 
