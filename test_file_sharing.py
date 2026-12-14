@@ -1,4 +1,3 @@
-
 import tempfile
 import random
 import shutil
@@ -47,6 +46,9 @@ try:
         print(
             f"Peer {manager.peer_id}: stored {count} chunks"
         )
+
+    # The loop above always runs, so a manifest exists here
+    assert manifest is not None
 
     # Verify all replica copies
     print("\nChecking replicas...")

@@ -1,4 +1,5 @@
 import json
+import os
 import socket
 import threading
 import struct
@@ -298,7 +299,18 @@ class FileSharingManager:
         print(f"Manifest announced: {manifest.filename}")
 
     def receive_manifest(self, manifest):
-        self.store.store_manifest(manifest)
+        """Merge an announced manifest with the local one. A peer with stale
+        metadata must never erase holders that we already know about."""
+        with self.manifest_lock:
+            old = self.store.load_manifest(manifest.file_id)
+            if old is not None:
+                for idx, holders in enumerate(old.replicas[:len(manifest.replicas)]):
+                    known = {h["peer_id"] for h in holders}
+                    manifest.replicas[idx] = holders + [
+                        h for h in manifest.replicas[idx]
+                        if h["peer_id"] not in known
+                    ]
+            self.store.store_manifest(manifest)
 
     def receive_chunk(self, file_id, chunk_index, data, expected_hash):
 
@@ -357,7 +369,9 @@ class FileSharingManager:
             sock.sendto(ack_packet, address)
 
             # If the chunk is already stored, resend final confirmation.
-            if self.store.has_chunk(file_id, chunk_index):
+            # A damaged copy must be overwritten, not confirmed as stored.
+            if self.store.has_chunk(file_id, chunk_index) and self.store.verify_chunk(
+                    file_id, chunk_index, manifest.chunk_hashes[chunk_index]):
 
                 stored_payload = json.dumps({
                     "file_id": file_id,
@@ -538,6 +552,10 @@ class FileSharingManager:
                     address
                 )
                 return
+
+            # TEST/DEMO ONLY: slow down serving so that a source can be
+            # killed during a download. Unset (0) in normal use.
+            time.sleep(float(os.environ.get("P2P_TEST_SERVE_DELAY", "0")))
 
             chunk_data = self.store.load_chunk(file_id, chunk_index)
             fragments = fragment_chunk(chunk_data, file_id, chunk_index, mtu=986)
@@ -798,7 +816,8 @@ class FileSharingManager:
     def update_manifest_replicas(self, file_id, chunk_index,
                                  add=None, remove=None):
         """Idempotently add/remove holders of one chunk in the stored
-        manifest. add = [{"peer_id","addr","port"}], remove = [peer_id]."""
+        manifest. add = [{"peer_id","addr","port"}], remove = [peer_id].
+        Returns True only if the manifest actually changed."""
         with self.manifest_lock:
             manifest = self.store.load_manifest(file_id)
 
@@ -822,6 +841,9 @@ class FileSharingManager:
                         "port": holder["port"]
                     })
                     known.add(holder["peer_id"])
+
+            if holders == manifest.replicas[chunk_index]:
+                return False
 
             manifest.replicas[chunk_index] = holders
             self.store.store_manifest(manifest)
@@ -860,13 +882,13 @@ class FileSharingManager:
             file_id = data["file_id"]
             chunk_index = int(data["chunk_index"])
 
-            self.update_manifest_replicas(
+            changed = self.update_manifest_replicas(
                 file_id, chunk_index, data.get("add"), data.get("remove")
             )
         except (ValueError, KeyError, UnicodeDecodeError):
             return
 
-        if self.lifecycle is not None:
+        if changed and self.lifecycle is not None:
             threading.Thread(
                 target=self.lifecycle.on_replica_changed,
                 args=(file_id, chunk_index),

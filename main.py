@@ -47,7 +47,20 @@ print("Encryption: AES-256-GCM enabled")
 # Start peer discovery and networking
 peer_sock = create_peer_socket(peer_port)
 
-local_ip = socket.gethostbyname(socket.gethostname())
+def _get_local_ip():
+    # gethostbyname(gethostname()) returns 127.0.1.1 on WSL/Linux, so ask the
+    # OS which interface address it would use instead (no packet is sent).
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        return s.getsockname()[0]
+    except OSError:
+        return socket.gethostbyname(socket.gethostname())
+    finally:
+        s.close()
+
+
+local_ip = _get_local_ip()
 
 # Create file-sharing manager
 # Create file-sharing manager with persistent peer identity
@@ -94,6 +107,7 @@ register_peer_callbacks(
 )
 
 discovery_sock = start_discovery(peer_port)
+lifecycle.start_periodic_repair()
 
 # Start receiver with file-sharing handler
 threading.Thread(
